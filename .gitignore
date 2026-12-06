@@ -2,5 +2,11 @@ data/
 *.local.md
 *_play.csv
 fanza_*.csv
+dlsite*.csv
+catalog*.json
+*_import.json
 !templates/*.csv
 library_export*.json
+# スタンドアロン版の実行時ファイル
+*.db
+__pycache__/
