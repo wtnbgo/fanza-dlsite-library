@@ -32,6 +32,11 @@
    `python3 collector/import_csv.py <CSVファイル>` で投入する
 4. (任意) 環境変数 `LIBRARY_TOKEN` を設定すると全画面にトークン認証が
    かかる。localhost 以外へ公開する場合は必ず認証を併用すること
+5. (任意) 定期再取得・拡張メタ収集を回す場合は、画面で依頼を記録し、
+   収集ランナー `collector/run_collection.py --once` を OS の
+   スケジューラから定期実行する。仕組みと OS 別 (systemd /
+   タスクスケジューラ / launchd) の設定方法は `SCHEDULING.md`、
+   設定サンプルは `deploy/` を参照
 
 ## Space 版の導入の流れ
 

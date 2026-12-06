@@ -42,6 +42,67 @@ source,work_id,title,creator,category,purchase_date,cover_url,detail_url
 |---|---|---|
 | `fetch/` | ブラウザで一覧を読み取り CSV を作る (取得ステップ) | **可能 (下記)** |
 | `import_csv.py` | CSV の検証・正規化とアプリへの投入 (決定的な処理) | 通常は不要 |
+| `run_collection.py` | アプリに記録された依頼を読み、ジョブ作成→フェッチャー呼び出し→結果の取り込みまでを行うランナー | 通常は不要 |
+
+## 収集ランナーとフェッチャー契約
+
+アプリ画面で記録された再取得 / 拡張メタ収集の依頼は、
+`run_collection.py` が処理します (定期実行の方法論は
+`SCHEDULING.md`、OS 別の設定サンプルは `deploy/`)。
+
+```sh
+python3 collector/run_collection.py --once [--limit 20] [--fetch-cmd "..."]
+```
+
+ランナーの動作:
+
+1. 未処理の依頼 (最新の取り込み完了より後に記録された
+   `refresh_request` / `enrichment_request`) を古い順に処理する
+2. 対象を決めてジョブファイルを書く
+   (`app/data/collection/job-<日時>-<種別>.json`)。
+   拡張メタ収集の対象は未収集分のうち購入日の新しい順で `--limit` 件まで、
+   再取得はソースごとに1ジョブ
+3. フェッチャーコマンド (`--fetch-cmd` か環境変数
+   `LIBRARY_FETCH_CMD`、無ければ同梱の `fetch/agent_handoff.py`) を
+   `cmd <job.json> <result.csv>` の形で呼ぶ
+4. 結果を取り込んで完了を記録する
+
+ジョブファイルの形式:
+
+```json
+{
+  "type": "enrichment",
+  "source": null,
+  "sources": ["dlsite", "fanza_books"],
+  "targets": [
+    {"source": "dlsite", "work_id": "RJ000000", "title": "…", "detail_url": "https://…"}
+  ]
+}
+```
+
+再取得ジョブは `type` が `refresh`、`source` が対象ソース1つで、
+`targets` は空 (一覧全体が対象のため)。
+
+フェッチャー契約:
+
+- 引数: `<job.json> <result.csv>`。結果は CSV でも JSON でもよい
+  (拡張メタの結果には `series` / `release_date` / `page_count` /
+  `meta_tags` / `enriched_at` 列を含められる。通常の目録列も同じ)
+- 終了コード 0 + 結果ファイルあり → ランナーが取り込んで依頼を
+  完了にする。結果が一部の作品だけでもよい (残りは未収集のまま
+  次回の対象になる)
+- 終了コード 3 → 「引き渡し済み」。同梱の `fetch/agent_handoff.py`
+  が使い、ジョブを `app/data/collection/inbox/` に置いて AI
+  エージェントの取得を待つ。依頼は未処理のまま残る
+- それ以外の終了コード、または結果ファイルが無い → 失敗。
+  依頼は未処理のまま残り、理由は `runner.log` に記録される
+
+同梱フェッチャー:
+
+| ファイル | 用途 |
+|---|---|
+| `fetch/agent_handoff.py` | 標準。ジョブを AI エージェントへ引き渡す (終了コード 3) |
+| `fetch/fake_fetcher.py` | テスト専用。ダミーの拡張メタ結果を作る。本番の取得には使わないこと |
 
 ## 取得ステップの入れ替えについて
 
