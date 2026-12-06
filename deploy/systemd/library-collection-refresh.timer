@@ -1,0 +1,14 @@
+# 再取得は週1回程度が目安 (毎週月曜 10:30)。
+# アプリ画面で「再取得を依頼する」を押しておくと、このタイマーが
+# 次回起動時に処理する。依頼が無ければランナーは何もしない。
+[Unit]
+Description=統合蔵書ライブラリ 再取得ランナーを週1回起動
+
+[Timer]
+OnCalendar=Mon 10:30
+# マシンが止まっていた場合は次回起動時にまとめて実行する
+Persistent=true
+Unit=library-collection-refresh.service
+
+[Install]
+WantedBy=timers.target
