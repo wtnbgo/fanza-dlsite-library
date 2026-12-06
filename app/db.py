@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS shelf_works (
     position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (shelf_id, work_pk)
 );
+CREATE TABLE IF NOT EXISTS enrichment_attempts (
+    work_id         INTEGER PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    gave_up         INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS sync_runs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind       TEXT NOT NULL,

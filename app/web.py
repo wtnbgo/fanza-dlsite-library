@@ -13,7 +13,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import db, importer, queries
+from . import db, enrich_worker, importer, queries
 from .render import SOURCE_LABELS, esc, help_box, list_url, page, work_card, work_row
 
 PAGE_SIZES = {"grid": 40, "dense": 100, "list": 50}
@@ -725,10 +725,20 @@ def main():
     server = ThreadingHTTPServer((host, port), Handler)
     server.data_dir = db.default_data_dir()
     server.access_token = os.environ.get("LIBRARY_TOKEN") or None
-    print(f"統合蔵書ライブラリ (スタンドアロン版): http://{host}:{port}/")
-    print(f"データディレクトリ: {server.data_dir}")
+    print(f"統合蔵書ライブラリ (スタンドアロン版): http://{host}:{port}/", flush=True)
+    print(f"データディレクトリ: {server.data_dir}", flush=True)
     if server.access_token:
-        print("アクセストークン認証: 有効")
+        print("アクセストークン認証: 有効", flush=True)
+    worker = enrich_worker.start(server.data_dir)
+    if worker is not None:
+        print(
+            "拡張メタ収集ワーカー: 有効"
+            f" (間隔 {worker.interval_sec:g} 秒 / 日次上限 {worker.daily_max} 件、"
+            "公開ページから少しずつ収集します)",
+            flush=True,
+        )
+    else:
+        print("拡張メタ収集ワーカー: 無効 (LIBRARY_ENRICH_DISABLE=1)", flush=True)
     server.serve_forever()
 
 
