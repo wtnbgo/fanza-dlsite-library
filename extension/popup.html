@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; font-size: 13px; width: 340px; margin: 0; padding: 12px 14px; color: #1f2937; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  .note { color: #6b7280; font-size: 12px; line-height: 1.5; }
+  .source { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+  .source .name { font-weight: 700; margin-bottom: 4px; }
+  .source .page { color: #6b7280; font-size: 12px; margin-bottom: 8px; word-break: break-all; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font-size: 13px; }
+  button:disabled { background: #9ca3af; cursor: not-allowed; }
+  #status { margin-top: 10px; line-height: 1.5; }
+  #last { margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 8px; line-height: 1.5; }
+  .ok { color: #047857; }
+  .ng { color: #b91c1c; }
+</style>
+</head>
+<body>
+  <h1>統合蔵書コレクター</h1>
+  <p class="note">
+    対象ページを開いた状態で「収集開始」を押してください。収集はページ側で進み、
+    完了すると CSV (library-&lt;source&gt;-日付.csv) がダウンロードされます。
+    進捗はページ右下の表示でも確認できます。
+  </p>
+
+  <div class="source" id="src-fanza_books">
+    <div class="name">FANZAブックス</div>
+    <div class="page">book.dmm.co.jp/shelf/ (目安: 669件)</div>
+    <button data-source="fanza_books" disabled>収集開始</button>
+  </div>
+
+  <div class="source" id="src-fanza_doujin">
+    <div class="name">FANZA同人</div>
+    <div class="page">www.dmm.co.jp/dc/-/mylibrary/ (目安: 452件)</div>
+    <button data-source="fanza_doujin" disabled>収集開始</button>
+  </div>
+
+  <div class="source" id="src-dlsite">
+    <div class="name">DLsite Play</div>
+    <div class="page">play.dlsite.com (目安: 45件)</div>
+    <button data-source="dlsite" disabled>収集開始</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="last"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

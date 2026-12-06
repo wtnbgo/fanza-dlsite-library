@@ -1,0 +1,97 @@
+"use strict";
+/*
+ * 統合蔵書コレクター — ポップアップ
+ *
+ * アクティブタブの URL からソースを判定し、対応する収集開始ボタンだけを
+ * 有効化する。開始はコンテンツスクリプトへメッセージを送るだけ。
+ * 進捗と結果はコンテンツスクリプトからの通知と chrome.storage で受け取る。
+ */
+
+const SOURCE_MATCHERS = [
+  { source: "fanza_books", test: (u) => u.startsWith("https://book.dmm.co.jp/shelf") },
+  { source: "fanza_doujin", test: (u) => u.startsWith("https://www.dmm.co.jp/dc/-/mylibrary") },
+  { source: "dlsite", test: (u) => u.startsWith("https://play.dlsite.com/") },
+];
+
+let activeTabId = null;
+let activeSource = null;
+
+function setStatus(text) {
+  document.getElementById("status").textContent = text || "";
+}
+
+function showResult(result) {
+  const el = document.getElementById("last");
+  if (!result) {
+    el.textContent = "";
+    return;
+  }
+  el.innerHTML = "";
+  const head = document.createElement("div");
+  head.textContent = "前回の結果 (" + (result.finishedAt || "") + ")";
+  head.style.fontWeight = "700";
+  const body = document.createElement("div");
+  body.textContent = result.summary || "";
+  body.className = result.ok ? "ok" : "ng";
+  el.appendChild(head);
+  el.appendChild(body);
+}
+
+async function init() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs && tabs[0];
+  if (tab) {
+    activeTabId = tab.id;
+    const url = tab.url || "";
+    for (const m of SOURCE_MATCHERS) {
+      if (m.test(url)) activeSource = m.source;
+    }
+  }
+  for (const btn of document.querySelectorAll("button[data-source]")) {
+    const source = btn.getAttribute("data-source");
+    if (source === activeSource) {
+      btn.disabled = false;
+      btn.addEventListener("click", () => startCollection(source));
+    }
+  }
+  if (!activeSource) {
+    setStatus("対象ページが開かれていません。FANZAブックス本棚 / FANZA同人マイライブラリ / DLsite Play のいずれかを開いてください。");
+  } else {
+    setStatus("対象ページを開いています。そのまま収集開始できます。");
+  }
+  try {
+    const stored = await chrome.storage.local.get("lcLastResult");
+    if (stored && stored.lcLastResult) showResult(stored.lcLastResult);
+  } catch (e) {
+    /* 前回結果が無ければ何もしない */
+  }
+}
+
+async function startCollection(source) {
+  if (activeTabId == null) return;
+  for (const btn of document.querySelectorAll("button[data-source]")) btn.disabled = true;
+  setStatus("収集を開始しました。進捗はページ右下の表示で確認できます。このポップアップは閉じても構いません。");
+  try {
+    await chrome.tabs.sendMessage(activeTabId, { type: "LC_START", source });
+  } catch (e) {
+    setStatus("ページ側のスクリプトに接続できませんでした。ページを再読み込みしてから開き直してください。");
+    for (const btn of document.querySelectorAll("button[data-source]")) {
+      if (btn.getAttribute("data-source") === activeSource) btn.disabled = false;
+    }
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg) return;
+  if (msg.type === "LC_PROGRESS") {
+    setStatus(msg.message || "");
+  } else if (msg.type === "LC_DONE") {
+    showResult(msg.result);
+    setStatus("");
+    for (const btn of document.querySelectorAll("button[data-source]")) {
+      if (btn.getAttribute("data-source") === activeSource) btn.disabled = false;
+    }
+  }
+});
+
+init();
