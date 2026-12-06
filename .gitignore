@@ -1,0 +1,6 @@
+data/
+*.local.md
+*_play.csv
+fanza_*.csv
+!templates/*.csv
+library_export*.json
