@@ -21,18 +21,29 @@ enrichment_request) を記録するだけで、取得そのものは行わない
 使い方:
 
     python3 collector/run_collection.py --once [--limit 20] \
-        [--fetch-cmd "コマンド"] [--data-dir DIR] [--dry-run]
+        [--fetch-cmd "コマンド"] [--data-dir DIR] [--inbox DIR] [--dry-run]
 
 フェッチャーは --fetch-cmd か環境変数 LIBRARY_FETCH_CMD で指定する。
 未指定の場合は同梱の agent_handoff.py (AI エージェントへの引き渡し) を使う。
 スケジューラ (systemd timer / タスクスケジューラ / launchd) からは
 --once を付けて定期実行する想定。deploy/ に設定サンプルがある。
+
+受信箱 (inbox) の自動取り込み:
+
+依頼処理の前に、受信箱フォルダ (既定は <データディレクトリ>/collection/inbox、
+環境変数 LIBRARY_INBOX_DIR か --inbox で変更可) にある
+library-*.csv / library-*.json (Chrome 拡張機能などのコレクターの
+出力ファイル) をファイル名順に取り込む。取り込みに成功したファイルは
+inbox/processed/ へ移動して保管し、失敗したファイルはその場に残して
+エラーをログに記録する (その場合の終了コードは 1)。取り込みは
+(source, work_id) の upsert なので、同じファイルの再取り込みは安全。
 """
 
 import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -60,9 +71,12 @@ def timestamp():
 
 
 class Runner:
-    def __init__(self, data_dir, fetch_cmd, limit, dry_run=False):
+    def __init__(self, data_dir, fetch_cmd, limit, dry_run=False, inbox_dir=None):
         self.data_dir = data_dir
         self.collection_dir = os.path.join(data_dir, "collection")
+        self.inbox_dir = inbox_dir or os.path.join(
+            self.collection_dir, "inbox"
+        )
         self.fetch_cmd = fetch_cmd
         self.limit = limit
         self.dry_run = dry_run
@@ -271,14 +285,90 @@ class Runner:
         }
         return self.run_job(conn, job)
 
+    # -- 受信箱 (inbox) の自動取り込み --
+    def inbox_files(self):
+        """取り込み対象の library-*.csv / library-*.json をファイル名順に返す。"""
+        if not os.path.isdir(self.inbox_dir):
+            return []
+        paths = []
+        for name in sorted(os.listdir(self.inbox_dir)):
+            if not name.startswith("library-"):
+                continue
+            if not name.lower().endswith((".csv", ".json")):
+                continue
+            path = os.path.join(self.inbox_dir, name)
+            if os.path.isfile(path):
+                paths.append(path)
+        return paths
+
+    def scan_inbox(self, conn):
+        """受信箱のファイルを順に取り込む。失敗があれば 1、無ければ 0。"""
+        files = self.inbox_files()
+        if not files:
+            return 0
+        self.log(
+            f"受信箱 ({self.inbox_dir}) の取り込み対象: {len(files)} 件"
+        )
+        failed = False
+        for path in files:
+            name = os.path.basename(path)
+            try:
+                outcome = self.apply_result(conn, path, f"inbox: {name}")
+            except Exception as exc:  # noqa: BLE001 - 解析エラー等を記録して継続
+                self.log(
+                    f"受信箱の取り込みに失敗しました: {name} ({exc})。"
+                    "ファイルは受信箱に残します。"
+                )
+                failed = True
+                continue
+            if outcome is None:
+                self.log(
+                    f"受信箱の取り込みに失敗しました: {name}"
+                    " (取り込める行がありません)。"
+                    "ファイルは受信箱に残します。"
+                )
+                failed = True
+                continue
+            added, updated = outcome
+            dest = self._archive_inbox_file(path)
+            if dest is None:
+                failed = True
+                continue
+            self.log(
+                f"受信箱から取り込みました: {name}"
+                f" (追加 {added} / 更新 {updated}) → {dest}"
+            )
+        return 1 if failed else 0
+
+    def _archive_inbox_file(self, path):
+        """取り込み済みファイルを受信箱の processed/ へ移動する。"""
+        processed_dir = os.path.join(self.inbox_dir, "processed")
+        name = os.path.basename(path)
+        dest = os.path.join(processed_dir, f"{timestamp()}-{name}")
+        try:
+            os.makedirs(processed_dir, exist_ok=True)
+            counter = 1
+            base = dest
+            while os.path.exists(dest):
+                counter += 1
+                dest = f"{base}.{counter}"
+            shutil.move(path, dest)
+        except OSError as exc:
+            self.log(
+                f"取り込み済みファイルの移動に失敗しました: {name} ({exc})。"
+                "取り込み自体は完了しています (再取り込みは安全です)。"
+            )
+            return None
+        return dest
+
     # -- 全体 --
     def run(self, conn):
+        exit_code = self.scan_inbox(conn)
         pending = self.pending_requests(conn)
         if not pending:
             self.log("未処理の依頼はありません。")
-            return 0
+            return exit_code
         self.log(f"未処理の依頼: {len(pending)} 件")
-        exit_code = 0
         while True:
             pending = self.pending_requests(conn)
             if not pending:
@@ -303,6 +393,16 @@ class Runner:
         pending = self.pending_requests(conn)
         print(f"データディレクトリ: {self.data_dir}")
         print(f"フェッチャー: {self.fetch_cmd}")
+        inbox = self.inbox_files()
+        if inbox:
+            print(f"受信箱 ({self.inbox_dir}) の取り込み予定: {len(inbox)} 件")
+            for path in inbox:
+                print(
+                    f"- {os.path.basename(path)} を取り込み、"
+                    "processed/ へ移動します"
+                )
+        else:
+            print("受信箱に取り込み対象ファイルはありません。")
         if not pending:
             print("未処理の依頼はありません。")
             return 0
@@ -401,6 +501,12 @@ def main(argv=None):
         help="アプリのデータディレクトリ (既定: 環境変数 LIBRARY_DATA_DIR または app/data)",
     )
     parser.add_argument(
+        "--inbox",
+        default=None,
+        help="受信箱フォルダ (既定: 環境変数 LIBRARY_INBOX_DIR、"
+        "無ければ <データディレクトリ>/collection/inbox)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="計画だけを表示し、ファイルも DB も変更しない",
@@ -411,7 +517,14 @@ def main(argv=None):
     fetch_cmd = (
         args.fetch_cmd or os.environ.get("LIBRARY_FETCH_CMD") or default_fetch_cmd()
     )
-    runner = Runner(data_dir, fetch_cmd, args.limit, dry_run=args.dry_run)
+    inbox_dir = (
+        args.inbox
+        or os.environ.get("LIBRARY_INBOX_DIR")
+        or os.path.join(data_dir, "collection", "inbox")
+    )
+    runner = Runner(
+        data_dir, fetch_cmd, args.limit, dry_run=args.dry_run, inbox_dir=inbox_dir
+    )
     if args.dry_run:
         conn = db.connect(data_dir)
         try:

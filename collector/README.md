@@ -42,7 +42,7 @@ source,work_id,title,creator,category,purchase_date,cover_url,detail_url
 |---|---|---|
 | `fetch/` | ブラウザで一覧を読み取り CSV を作る (取得ステップ) | **可能 (下記)** |
 | `import_csv.py` | CSV の検証・正規化とアプリへの投入 (決定的な処理) | 通常は不要 |
-| `run_collection.py` | アプリに記録された依頼を読み、ジョブ作成→フェッチャー呼び出し→結果の取り込みまでを行うランナー | 通常は不要 |
+| `run_collection.py` | 受信箱 (inbox) の CSV / JSON 自動取り込みと、アプリに記録された依頼の処理 (ジョブ作成→フェッチャー呼び出し→結果の取り込み) を行うランナー | 通常は不要 |
 
 ## 収集ランナーとフェッチャー契約
 
@@ -56,6 +56,15 @@ python3 collector/run_collection.py --once [--limit 20] [--fetch-cmd "..."]
 
 ランナーの動作:
 
+0. **受信箱 (inbox) の自動取り込み**: まず受信箱フォルダ
+   (既定は `app/data/collection/inbox/`、環境変数
+   `LIBRARY_INBOX_DIR` か `--inbox` で変更可) にある
+   `library-*.csv` / `library-*.json` — Chrome 拡張機能など
+   コレクターの出力ファイル — をファイル名順に取り込む。
+   成功したファイルは `inbox/processed/` へ移動して保管し、
+   失敗したファイルはその場に残してエラーをログに記録する
+   (終了コードは 1 になる)。取り込みは upsert なので再取り込みは
+   安全。日常運用の流れは `SCHEDULING.md` の「日常運用」を参照
 1. 未処理の依頼 (最新の取り込み完了より後に記録された
    `refresh_request` / `enrichment_request`) を古い順に処理する
 2. 対象を決めてジョブファイルを書く
