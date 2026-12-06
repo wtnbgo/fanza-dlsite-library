@@ -194,7 +194,7 @@
       "完了: DLsite Play " + list.length + "件を CSV に保存しました" +
       " (book " + (c.book || 0) + " / game " + (c.game || 0) +
       " / music " + (c.music || 0) + " / video " + (c.video || 0) + ")" +
-      "。既知の総件数 (45件) と内訳 (book 5 / game 38 / music 1 / video 1) と一致するか確認してください。" +
+      "。Play 画面のカテゴリ別表示件数と、合計・内訳が一致するか確認してください。" +
       "一致しない場合は部分取得として扱い、投入しないでください。";
     C.finishOverlay(summary, false);
     C.saveResult({ source: SOURCE, ok: true, summary, finishedAt: new Date().toLocaleString("ja-JP") });
