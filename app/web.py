@@ -11,7 +11,7 @@ import re
 import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from . import db, importer, queries
 from .render import SOURCE_LABELS, esc, help_box, list_url, page, work_card, work_row
@@ -90,7 +90,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _redirect(self, location):
         self.send_response(303)
-        self.send_header("Location", location)
+        # Location ヘッダは latin-1 範囲しか送れないため、日本語の flash
+        # メッセージ等は必ずパーセントエンコードする (Windows / Linux 共通)
+        self.send_header("Location", quote(location, safe="/?=&%#"))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
