@@ -1,0 +1,208 @@
+"use strict";
+/*
+ * FANZA同人 (www.dmm.co.jp/dc/-/mylibrary/) 収集
+ *
+ * 購入済み一覧は画面左の細いカラムのみ (中央のストア表示は対象外)。
+ * カラム内は遅延読み込みのため、最下部までスクロール → 待ち → 再計測を、
+ * 「複数回スクロールしても増えない」まで繰り返す (1回で終端と判断しない)。
+ * 各項目: サムネイル、形式ラベル、タイトル、サークル名、購入日 (日付見出しで
+ * グループ化)、リンク (product_id=d_XXXXXX が work_id)。
+ */
+(function () {
+  const C = window.__lcCore;
+  if (!C) return;
+  const SOURCE = "fanza_doujin";
+
+  const PRODUCT_ID_RE = /product_id=(d_\d+)/;
+  // 形式ラベル (長いものから照合する)
+  const FORMAT_LABELS = [
+    "コミック・一部AI",
+    "ゲーム・一部AI",
+    "コミック・AI",
+    "CG・AI",
+    "コミック",
+    "ゲーム",
+    "動画",
+    "ボイス",
+    "CG",
+  ];
+
+  function itemAnchors() {
+    const out = [];
+    for (const a of document.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href") || "";
+      if (PRODUCT_ID_RE.test(href)) out.push(a);
+    }
+    return out;
+  }
+
+  // アイテムリンク群を含むスクロール可能なカラムを探す
+  function findScrollContainer() {
+    const anchors = itemAnchors();
+    if (!anchors.length) return document.scrollingElement || document.documentElement;
+    let node = anchors[0];
+    let best = null;
+    while (node && node !== document.body) {
+      if (node.scrollHeight > node.clientHeight + 50 && node.clientHeight > 100) {
+        best = node;
+        break;
+      }
+      node = node.parentElement;
+    }
+    return best || document.scrollingElement || document.documentElement;
+  }
+
+  function matchFormat(text) {
+    if (!text) return "";
+    for (const label of FORMAT_LABELS) {
+      if (text.includes(label)) return label;
+    }
+    return "";
+  }
+
+  function coverFallback(workId, format) {
+    if (/^コミック/.test(format)) {
+      return "https://pics.dmm.co.jp/digital/comic/" + workId + "/" + workId + "jp-001.jpg";
+    }
+    if (/^ゲーム/.test(format)) {
+      return "https://pics.dmm.co.jp/digital/game/" + workId + "/" + workId + "jp-001.jpg";
+    }
+    if (/^ボイス/.test(format)) {
+      return "https://doujin-assets.dmm.co.jp/digital/voice/" + workId + "/" + workId + "pr.jpg";
+    }
+    if (format) {
+      // CG / CG・AI / 動画 など
+      return "https://doujin-assets.dmm.co.jp/digital/cg/" + workId + "/" + workId + "pr.jpg";
+    }
+    return "";
+  }
+
+  function extractItems(rows) {
+    for (const a of itemAnchors()) {
+      const href = a.getAttribute("href") || "";
+      const m = href.match(PRODUCT_ID_RE);
+      if (!m) continue;
+      const workId = m[1];
+      if (rows.has(workId)) continue;
+
+      // アイテムコンテナ (画像か形式ラベルを含む階層まで遡る)
+      let container = a;
+      for (let i = 0; i < 6 && container.parentElement; i++) {
+        const hasImg = container.querySelector && container.querySelector("img");
+        const hasLabel = container.querySelector && container.querySelector('[class*="icon"], [class*="label"], [class*="type"], [class*="format"]');
+        if (hasImg || hasLabel) break;
+        container = container.parentElement;
+      }
+      const img = container.querySelector ? container.querySelector("img") : null;
+
+      let title = "";
+      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
+      if (!title) title = (a.getAttribute("title") || "").trim();
+      if (!title) {
+        // リンクテキストから形式ラベルやサークル名を除いた残りをタイトルとみなす
+        title = (a.textContent || "").trim();
+      }
+
+      const containerText = container.textContent || "";
+      const format = matchFormat(containerText);
+
+      // サークル名: コンテナ内のサークル系リンク、または circle 系要素
+      let creator = "";
+      const circleEl = container.querySelector
+        ? container.querySelector('[class*="circle"], [class*="maker"]')
+        : null;
+      if (circleEl) creator = circleEl.textContent.trim();
+      if (!creator && container.querySelectorAll) {
+        for (const link of container.querySelectorAll("a")) {
+          const lh = link.getAttribute("href") || "";
+          if (/circle|maker/.test(lh)) {
+            creator = link.textContent.trim();
+            if (creator) break;
+          }
+        }
+      }
+
+      let cover = "";
+      if (img) {
+        cover = img.getAttribute("data-src") || img.getAttribute("src") || "";
+        if (cover) {
+          try {
+            cover = new URL(cover, location.href).href;
+          } catch (e) {
+            cover = "";
+          }
+        }
+      }
+      if (!cover || /now_printing|noimage|no_image/.test(cover)) {
+        cover = coverFallback(workId, format) || cover;
+      }
+
+      const purchaseDate = C.findPrecedingDate(a, document.body);
+      const detailUrl =
+        "https://www.dmm.co.jp/dc/-/mylibrary/detail/=/product_id=" + workId + "/";
+
+      rows.set(workId, {
+        source: SOURCE,
+        work_id: workId,
+        title,
+        creator,
+        category: format,
+        purchase_date: purchaseDate,
+        cover_url: cover,
+        detail_url: detailUrl,
+      });
+    }
+  }
+
+  async function collect() {
+    C.checkStopConditions(document, location.href);
+    const rows = new Map();
+    const container = findScrollContainer();
+    const isWindow = container === document.scrollingElement || container === document.documentElement;
+
+    let stableRounds = 0;
+    let lastCount = -1;
+    // 遅延読み込み: 最下部までスクロール → 読み込み待ち → 再計測。
+    // 増えなかった回が3回続くまで終端と判断しない。
+    for (let round = 0; round < 300; round++) {
+      C.checkCancelled();
+      extractItems(rows);
+      C.reportProgress(SOURCE, "読み込み中… 現在 " + rows.size + "件", rows.size);
+      if (rows.size === lastCount) {
+        stableRounds += 1;
+        if (stableRounds >= 3) break;
+      } else {
+        stableRounds = 0;
+        lastCount = rows.size;
+      }
+      if (isWindow) {
+        window.scrollTo(0, document.body.scrollHeight);
+      } else {
+        container.scrollTop = container.scrollHeight;
+      }
+      // 追加読み込みの描画を待つ (ポーリングで増加を検知しつつ最大約3秒)
+      const before = rows.size;
+      for (let waited = 0; waited < 3000; waited += 300) {
+        await C.sleep(300);
+        C.checkCancelled();
+        extractItems(rows);
+        if (rows.size > before) break;
+      }
+      await C.pace(500);
+    }
+
+    const list = Array.from(rows.values());
+    if (list.length === 0) {
+      throw new C.StopError("作品が1件も取れませんでした。左カラムの一覧が表示されているか確認してください。");
+    }
+    C.downloadCsv(SOURCE, list);
+    const dates = list.map((r) => r.purchase_date).filter(Boolean).sort();
+    const range = dates.length ? " (購入日: " + dates[dates.length - 1] + " 〜 " + dates[0] + ")" : "";
+    return (
+      "完了: FANZA同人 " + list.length + "件を CSV に保存しました" + range +
+      "。既知の総件数 (452件) と一致するか確認してください。一致しない場合は部分取得として扱い、投入しないでください。"
+    );
+  }
+
+  C.listenForStart(SOURCE, "FANZA同人", collect);
+})();

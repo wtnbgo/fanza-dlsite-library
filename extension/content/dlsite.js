@@ -1,0 +1,219 @@
+"use strict";
+/*
+ * DLsite Play (play.dlsite.com) 収集
+ *
+ * ライブラリは全件1画面。カテゴリは「すべて」ビューのバッジから推測せず、
+ * ?category=book|music|video|game のフィルタビューを直接列挙して確定させる。
+ * Play は JS 描画のため、カテゴリごとに実際にページ遷移して描画を待ち、
+ * 進捗は sessionStorage に保持して遷移をまたいで継続する。
+ * 購入日はリスト表示の購入日見出し (グループ化) から取る。
+ */
+(function () {
+  const C = window.__lcCore;
+  if (!C) return;
+  const SOURCE = "dlsite";
+  const JOB_KEY = "lc_dlsite_job";
+  const CATEGORIES = ["book", "music", "video", "game"];
+  const WORK_RE = /\/work\/((?:RJ|VJ)[A-Za-z0-9]+)/;
+
+  function loadJob() {
+    try {
+      const raw = sessionStorage.getItem(JOB_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveJob(job) {
+    try {
+      if (job) sessionStorage.setItem(JOB_KEY, JSON.stringify(job));
+      else sessionStorage.removeItem(JOB_KEY);
+    } catch (e) {
+      /* 保存できない環境では継続不可 */
+    }
+  }
+
+  function currentCategory() {
+    const p = new URL(location.href).searchParams.get("category");
+    return CATEGORIES.includes(p) ? p : null;
+  }
+
+  function categoryUrl(cat) {
+    return "https://play.dlsite.com/?category=" + cat;
+  }
+
+  // 表紙 URL の生成規則 (実サンプルで検証済み):
+  // ID 数値を1000単位で切り上げたフォルダ。RJ系は work/doujin、VJ系は work/professional。
+  function coverUrl(workId) {
+    const prefix = workId.slice(0, 2);
+    const digits = workId.slice(2);
+    const num = parseInt(digits, 10);
+    if (isNaN(num)) return "";
+    const folderNum = Math.ceil(num / 1000) * 1000;
+    const folder = prefix + String(folderNum).padStart(digits.length, "0");
+    const kind = prefix === "VJ" ? "professional" : "doujin";
+    return (
+      "https://img.dlsite.jp/modpub/images2/work/" + kind + "/" + folder + "/" + workId + "_img_main.jpg"
+    );
+  }
+
+  function workAnchors() {
+    const out = [];
+    for (const a of document.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href") || "";
+      if (WORK_RE.test(href)) out.push(a);
+    }
+    return out;
+  }
+
+  // JS 描画が終わるまで待つ (作品リンクが出るか、0件表示が出るまで)
+  async function waitForRender() {
+    for (let waited = 0; waited < 20000; waited += 400) {
+      C.checkCancelled();
+      if (workAnchors().length > 0) return true;
+      const text = (document.body && document.body.textContent) || "";
+      if (/0\s*件|作品がありません|表示する作品がありません/.test(text)) return false;
+      await C.sleep(400);
+    }
+    return workAnchors().length > 0;
+  }
+
+  function extractCategory(cat, rows) {
+    for (const a of workAnchors()) {
+      const href = a.getAttribute("href") || "";
+      const m = href.match(WORK_RE);
+      if (!m) continue;
+      const workId = m[1];
+      if (rows[workId]) continue;
+
+      let container = a;
+      for (let i = 0; i < 6 && container.parentElement; i++) {
+        if (container.querySelector && container.querySelector("img")) break;
+        container = container.parentElement;
+      }
+      const img = container.querySelector ? container.querySelector("img") : null;
+
+      let title = "";
+      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
+      if (!title) title = (a.getAttribute("title") || a.textContent || "").trim();
+
+      // サークル名: circle/maker 系要素・リンクを優先し、無ければ行テキストから拾う
+      let creator = "";
+      const circleEl = container.querySelector
+        ? container.querySelector('[class*="circle"], [class*="maker"]')
+        : null;
+      if (circleEl) creator = circleEl.textContent.trim();
+      if (!creator && container.querySelectorAll) {
+        for (const link of container.querySelectorAll("a")) {
+          const lh = link.getAttribute("href") || "";
+          if (/circle|maker/.test(lh)) {
+            creator = link.textContent.trim();
+            if (creator) break;
+          }
+        }
+      }
+
+      // 購入日: 行内にあればそれを、無ければ前の日付見出しから
+      let purchaseDate = C.normaliseDate(container.textContent);
+      if (!purchaseDate) purchaseDate = C.findPrecedingDate(a, document.body);
+
+      rows[workId] = {
+        source: SOURCE,
+        work_id: workId,
+        title,
+        creator,
+        category: cat,
+        purchase_date: purchaseDate,
+        cover_url: coverUrl(workId),
+        detail_url: "https://play.dlsite.com/work/" + workId,
+      };
+    }
+  }
+
+  async function advance() {
+    const job = loadJob();
+    if (!job) return;
+    C.createOverlay("統合蔵書コレクター: DLsite Play");
+    try {
+      C.checkStopConditions(document, location.href);
+      const cat = CATEGORIES[job.index];
+      if (!cat) return finish(job);
+      if (currentCategory() !== cat) {
+        C.updateOverlay("カテゴリ「" + cat + "」のページへ移動します…");
+        await C.pace(500);
+        location.href = categoryUrl(cat);
+        return; // 遷移先でスクリプトが再実行され、続きから処理する
+      }
+      C.updateOverlay("カテゴリ「" + cat + "」を描画待ち…");
+      const hasItems = await waitForRender();
+      const rows = job.rows || {};
+      const before = Object.keys(rows).length;
+      if (hasItems) extractCategory(cat, rows);
+      job.rows = rows;
+      job.counts = job.counts || {};
+      job.counts[cat] = Object.keys(rows).length - before;
+      job.index += 1;
+      saveJob(job);
+      C.updateOverlay(
+        "カテゴリ「" + cat + "」: " + job.counts[cat] + "件 (累計 " + Object.keys(rows).length + "件)"
+      );
+      await C.pace(600);
+      if (job.index < CATEGORIES.length) {
+        location.href = categoryUrl(CATEGORIES[job.index]);
+      } else {
+        finish(job);
+      }
+    } catch (e) {
+      saveJob(null);
+      let summary;
+      if (e instanceof C.CancelError) {
+        summary = "キャンセルされました。CSV はダウンロードしていません。";
+      } else if (e instanceof C.StopError) {
+        summary = "停止条件に遭遇したため中止しました: " + e.reason;
+      } else {
+        summary = "エラーで中止しました: " + (e && e.message ? e.message : String(e));
+      }
+      C.finishOverlay(summary, true);
+      C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
+    }
+  }
+
+  function finish(job) {
+    const list = Object.values(job.rows || {});
+    saveJob(null);
+    if (list.length === 0) {
+      const summary = "作品が1件も取れませんでした。ライブラリが表示されているか確認してください。";
+      C.finishOverlay(summary, true);
+      C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
+      return;
+    }
+    C.downloadCsv(SOURCE, list);
+    const c = job.counts || {};
+    const summary =
+      "完了: DLsite Play " + list.length + "件を CSV に保存しました" +
+      " (book " + (c.book || 0) + " / game " + (c.game || 0) +
+      " / music " + (c.music || 0) + " / video " + (c.video || 0) + ")" +
+      "。既知の総件数 (45件) と内訳 (book 5 / game 38 / music 1 / video 1) と一致するか確認してください。" +
+      "一致しない場合は部分取得として扱い、投入しないでください。";
+    C.finishOverlay(summary, false);
+    C.saveResult({ source: SOURCE, ok: true, summary, finishedAt: new Date().toLocaleString("ja-JP") });
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "LC_START" && msg.source === SOURCE) {
+      if (loadJob()) return; // 実行中
+      saveJob({ index: 0, rows: {}, counts: {} });
+      advance();
+    }
+  });
+
+  // カテゴリ遷移で再読み込みされた場合、ジョブがあれば継続する
+  if (loadJob()) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => advance());
+    } else {
+      advance();
+    }
+  }
+})();
