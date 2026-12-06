@@ -8,6 +8,7 @@
 
 import os
 import re
+import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -55,11 +56,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # アクセスログを黙らせる
         pass
 
+    # SQLite の接続はスレッドをまたいで使えない (check_same_thread) ため、
+    # ThreadingHTTPServer のワーカースレッドごとに接続を持つ。
+    _local = threading.local()
+
     @property
     def conn(self):
-        if not hasattr(self.server, "_conn"):
-            self.server._conn = db.connect(self.server.data_dir)
-        return self.server._conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = db.connect(self.server.data_dir)
+            self._local.conn = conn
+        return conn
 
     def _token_ok(self):
         token = self.server.access_token

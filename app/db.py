@@ -85,6 +85,8 @@ def connect(data_dir=None):
     conn = sqlite3.connect(os.path.join(data_dir, "library.db"))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # スレッドごとに接続を持つサーバ (web.py) でも書き込み競合で即エラーにしない
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.executescript(SCHEMA)
     return conn
 
