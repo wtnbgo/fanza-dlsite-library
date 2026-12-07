@@ -112,20 +112,42 @@
     return null;
   }
 
+  // Cloudflare のチャレンジページの目印 (監査 F8)
+  const CLOUDFLARE_MARKERS = [
+    "Just a moment",
+    "cf-chl",
+    "challenges.cloudflare.com",
+    "Attention Required",
+  ];
+
   // 停止条件に当たれば理由文字列、なければ null を返す
   function blockedReason(finalUrl, html) {
     const url = String(finalUrl || "");
-    if (url.includes("accounts.dmm.co.jp") || url.includes("/service/login")) {
+    if (
+      url.includes("accounts.dmm.co.jp") ||
+      url.includes("login.dlsite.com") ||
+      url.includes("/service/login")
+    ) {
       return "ログイン壁に当たりました: " + url;
     }
     if (html && parse.CAPTCHA_MARKERS.some((m) => html.includes(m))) {
       return "CAPTCHA を検出しました";
     }
+    if (html && CLOUDFLARE_MARKERS.some((m) => html.includes(m))) {
+      return "Cloudflare のチャレンジを検出しました";
+    }
     return null;
   }
 
   function isAgeCheckUrl(url) {
-    return String(url || "").includes("age_check");
+    // DMM の年齢確認ページだけを対象にする (監査 Codex §7)。
+    // 任意の URL に age_check の文字列が含まれるだけでは判定しない
+    try {
+      const u = new URL(String(url || ""));
+      return u.host === "www.dmm.co.jp" && u.pathname.startsWith("/age_check/");
+    } catch (e) {
+      return false;
+    }
   }
 
   function localDayKey(date) {
@@ -143,6 +165,9 @@
       suspendedAt: "",
       day: localDayKey(),
       doneToday: 0,
+      // 日次上限は成功数ではなくリクエスト総数で数える (監査 F8)。
+      // 年齢確認ゲートの往復なども含む
+      requestsToday: 0,
       lastRunAt: "",
       lastMessage: "",
     };
@@ -152,7 +177,7 @@
   function rollDay(settings) {
     const today = localDayKey();
     if (settings.day !== today) {
-      return { ...settings, day: today, doneToday: 0 };
+      return { ...settings, day: today, doneToday: 0, requestsToday: 0 };
     }
     return settings;
   }
@@ -177,6 +202,7 @@
     ageGateUrl,
     detailUrlFor,
     blockedReason,
+    CLOUDFLARE_MARKERS,
     isAgeCheckUrl,
     localDayKey,
     defaultSettings,

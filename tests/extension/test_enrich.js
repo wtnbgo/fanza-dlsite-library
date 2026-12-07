@@ -118,3 +118,58 @@ test("detailUrlFor: komiflo と未知ソースは null", () => {
   assert.equal(detailUrlFor({ source: "other", work_id: "1" }), null);
   assert.equal(detailUrlFor(null), null);
 });
+
+/* ---- 監査 B3: 停止条件・日次カウンタ ---- */
+
+const enrich = require("../../extension/lib/enrich.js");
+
+test("blockedReason: DLsite ログイン壁と Cloudflare を検出する", () => {
+  assert.ok(
+    enrich.blockedReason("https://login.dlsite.com/login", "").includes("ログイン壁")
+  );
+  assert.ok(
+    enrich
+      .blockedReason("https://www.dlsite.com/", "<title>Just a moment...</title>")
+      .includes("Cloudflare")
+  );
+  assert.ok(
+    enrich
+      .blockedReason("https://www.dlsite.com/", "Attention Required! | Cloudflare")
+      .includes("Cloudflare")
+  );
+  assert.equal(
+    enrich.blockedReason("https://www.dlsite.com/maniax/", "<html>通常ページ</html>"),
+    null
+  );
+});
+
+test("isAgeCheckUrl: DMM の /age_check/ だけを対象にする", () => {
+  assert.equal(
+    enrich.isAgeCheckUrl("https://www.dmm.co.jp/age_check/=/declared=yes/"),
+    true
+  );
+  assert.equal(
+    enrich.isAgeCheckUrl("https://evil.example/age_check/"),
+    false
+  );
+  assert.equal(
+    enrich.isAgeCheckUrl("https://www.dmm.co.jp/dc/doujin/-/detail/age_check"),
+    false
+  );
+  assert.equal(enrich.isAgeCheckUrl("not a url"), false);
+});
+
+test("rollDay: 日付が変わると doneToday と requestsToday がリセットされる", () => {
+  const s = {
+    ...enrich.defaultSettings(),
+    day: "2000-01-01",
+    doneToday: 42,
+    requestsToday: 99,
+  };
+  const rolled = enrich.rollDay(s);
+  assert.equal(rolled.doneToday, 0);
+  assert.equal(rolled.requestsToday, 0);
+  const same = enrich.rollDay(rolled);
+  assert.equal(same.requestsToday, 0);
+  assert.equal(enrich.defaultSettings().requestsToday, 0);
+});

@@ -145,6 +145,32 @@ parsed.hash = "";
 return parsed.toString();
 }
 
+/*
+ * 表紙 URL のホスト許可リスト (監査 F10 / Codex §8)。各ソースの
+ * 公式 CDN 以外のホストは表紙として読み込ませない (空にする)。
+ * 詳細 URL と違い、表紙はアプリ画面で <img> として表示されるため、
+ * 取り込みデータ由来の任意ホスト読み込みを防ぐ。
+ */
+const COVER_HOSTS = new Set([
+"pics.dmm.co.jp",
+"ebook-assets.dmm.co.jp",
+"doujin-assets.dmm.co.jp",
+"img.dlsite.jp",
+"t.komiflo.com",
+]);
+
+function sanitiseCoverUrl(url) {
+const cleaned = sanitiseUrl(url);
+if (!cleaned) return null;
+let host = "";
+try {
+host = new URL(cleaned).host;
+} catch (e) {
+return null;
+}
+return COVER_HOSTS.has(host) ? cleaned : null;
+}
+
 function splitTags(value) {
 if (value == null) return [];
 if (Array.isArray(value)) {
@@ -205,7 +231,7 @@ title: String(row.title || "").trim(),
 creator: String(row.creator || "").trim(),
 category: String(row.category || "").trim(),
 purchase_date: String(row.purchase_date || "").trim() || null,
-cover_url: sanitiseUrl(row.cover_url),
+cover_url: sanitiseCoverUrl(row.cover_url),
 detail_url: sanitiseUrl(row.detail_url),
 series: String(row.series || "").trim() || null,
 release_date: String(row.release_date || "").trim() || null,
@@ -493,6 +519,8 @@ MAX_NOTE_FIELD,
 MAX_URL_FIELD,
 MAX_TAGS,
 MAX_EXTRA_KEYS,
+COVER_HOSTS,
+sanitiseCoverUrl,
 workKey,
 normaliseWorkId,
 nowIso,

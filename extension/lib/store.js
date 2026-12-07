@@ -506,7 +506,7 @@
         rec.purchase_date = String(fields.purchase_date || "") || null;
       }
       if (has("cover_url")) {
-        rec.cover_url = model.sanitiseUrl(String(fields.cover_url || ""));
+        rec.cover_url = model.sanitiseCoverUrl(String(fields.cover_url || ""));
       }
       if (has("detail_url")) {
         rec.detail_url = model.sanitiseUrl(String(fields.detail_url || ""));
@@ -703,7 +703,7 @@
         if (entry.release_date) rec.release_date = String(entry.release_date);
         if (entry.purchase_date) rec.purchase_date = String(entry.purchase_date);
         if (entry.cover_url) {
-          const u = model.sanitiseUrl(String(entry.cover_url));
+          const u = model.sanitiseCoverUrl(String(entry.cover_url));
           if (u) rec.cover_url = u;
         }
         // extra (出版社名・レーベル・種類 等のソース固有項目) はマージする

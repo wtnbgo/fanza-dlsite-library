@@ -342,7 +342,7 @@ test("mergeWorks: 同一ソースの重複を統合する (状態・タグ・本
     {
       source: "dlsite", work_id: "RJ300002", title: "統合元", creator: "作者",
       category: "book", purchase_date: "2025-03-01",
-      cover_url: "https://example.com/cover.jpg",
+      cover_url: "https://pics.dmm.co.jp/cover.jpg",
       detail_url: "https://play.dlsite.com/work/RJ300002",
       added_at: "2026-01-01T00:00:00+0900",
     },
@@ -368,7 +368,7 @@ test("mergeWorks: 同一ソースの重複を統合する (状態・タグ・本
   // 目録項目: keep の非空値が勝ち、空は drop で補われる
   assert.equal(merged.title, "統合先");
   assert.equal(merged.purchase_date, "2025-03-01");
-  assert.equal(merged.cover_url, "https://example.com/cover.jpg");
+  assert.equal(merged.cover_url, "https://pics.dmm.co.jp/cover.jpg");
   assert.equal(merged.series, "シリーズ");
   assert.equal(merged.release_date, "2025-02-01");
   assert.equal(merged.extra["出版社名"], "出版社");
@@ -402,12 +402,12 @@ test("mergeWorks: 両方に値がある目録項目と extra は keep が勝つ"
     {
       source: "fanza_books", work_id: "b0000000001", title: "keep側", creator: "作者",
       category: "", purchase_date: "2026-01-01",
-      cover_url: "https://example.com/keep.jpg", detail_url: "",
+      cover_url: "https://pics.dmm.co.jp/keep.jpg", detail_url: "",
     },
     {
       source: "fanza_books", work_id: "b0000000002", title: "drop側", creator: "作者",
       category: "", purchase_date: "2025-01-01",
-      cover_url: "https://example.com/drop.jpg", detail_url: "",
+      cover_url: "https://pics.dmm.co.jp/drop.jpg", detail_url: "",
     },
   ]);
   const keepKey = model.workKey("fanza_books", "b0000000001");
@@ -422,7 +422,7 @@ test("mergeWorks: 両方に値がある目録項目と extra は keep が勝つ"
   const merged = await store.mergeWorks(keepKey, dropKey);
   assert.equal(merged.title, "keep側");
   assert.equal(merged.purchase_date, "2026-01-01");
-  assert.equal(merged.cover_url, "https://example.com/keep.jpg");
+  assert.equal(merged.cover_url, "https://pics.dmm.co.jp/keep.jpg");
   assert.equal(merged.extra["レーベル"], "keepレーベル");
   assert.equal(merged.extra["出版社名"], "drop社");
 });
@@ -555,4 +555,44 @@ test("mergeWorks の原子性: 失敗時はロールバックされる", async (
   const merged = await store.mergeWorks(key1, key2);
   assert.equal(merged.work_id, "b1");
   assert.equal(await store.getWork(key2), null);
+});
+
+test("表紙ホスト許可リスト: 公式 CDN 以外の表紙は空になる", async () => {
+  // モデルレベル
+  assert.equal(
+    model.sanitiseCoverUrl("https://pics.dmm.co.jp/x.jpg"),
+    "https://pics.dmm.co.jp/x.jpg"
+  );
+  assert.equal(
+    model.sanitiseCoverUrl("https://img.dlsite.jp/x.jpg"),
+    "https://img.dlsite.jp/x.jpg"
+  );
+  assert.equal(model.sanitiseCoverUrl("https://evil.example/x.jpg"), null);
+  assert.equal(model.sanitiseCoverUrl("https://pics.dmm.co.jp.evil.example/x.jpg"), null);
+  // 取り込みレベル
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "11",
+      title: "t",
+      cover_url: "https://tracker.example/cover.jpg",
+    },
+    {
+      source: "komiflo",
+      work_id: "12",
+      title: "t2",
+      cover_url: "https://t.komiflo.com/cover.jpg",
+    },
+  ]);
+  const bad = await store.getWork(model.workKey("komiflo", "11"));
+  const good = await store.getWork(model.workKey("komiflo", "12"));
+  assert.equal(bad.cover_url, null);
+  assert.equal(good.cover_url, "https://t.komiflo.com/cover.jpg");
+  // 詳細適用レベル
+  await store.applyEnrichment([
+    { source: "komiflo", work_id: "12", cover_url: "https://evil.example/x.jpg" },
+  ]);
+  const after = await store.getWork(model.workKey("komiflo", "12"));
+  assert.equal(after.cover_url, "https://t.komiflo.com/cover.jpg");
 });

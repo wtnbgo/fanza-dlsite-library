@@ -6,8 +6,8 @@
  * - コンテンツスクリプトの目録収集結果 (LC_IMPORT_ROWS) を IndexedDB へ取り込む
  * - chrome.alarms (1分間隔) で詳細収集を少しずつ進める。取得はログイン不要の
  *   公開ページのみで、ブラウザ自身の Cookie を使う (年齢確認は普段の
- *   ブラウジングで通過済みのことが多い)。解析はオフスクリーンドキュメントに
- *   委ねる。停止条件 (403/429・ログイン壁・CAPTCHA) に当たったら中断し、
+ *   ブラウジングで通過済みのことが多い)。解析は lib/parse.js をワーカー内で
+ *   直接呼ぶ。停止条件 (403/429・ログイン壁・CAPTCHA) に当たったら中断し、
  *   アプリ画面から手動で再開するまで止める
  * - アプリ画面・ポップアップへの統計と設定の受け渡し
  */
@@ -61,7 +61,10 @@ function namedError(name, message) {
 
 /* ---- 公開ページの取得 (年齢確認ゲート対応) ---- */
 
-async function fetchOnce(url) {
+async function fetchOnce(url, counter) {
+  // 日次上限はリクエスト総数で数える (監査 F8): 実際に fetch する
+  // たびに呼び出し元のカウンタを進める
+  if (counter) counter.requests = (counter.requests || 0) + 1;
   let resp;
   try {
     resp = await fetch(url, {
@@ -71,7 +74,13 @@ async function fetchOnce(url) {
   } catch (e) {
     throw namedError("FetchError", "取得に失敗しました: " + url + ": " + e.message);
   }
-  if (resp.status === 403 || resp.status === 429) {
+  // 401 (認証壁) と 503 (混雑・メンテナンス) も停止条件として扱う
+  if (
+    resp.status === 401 ||
+    resp.status === 403 ||
+    resp.status === 429 ||
+    resp.status === 503
+  ) {
     throw namedError("BlockedError", "HTTP " + resp.status + ": " + url);
   }
   if (resp.status === 404 || resp.status === 410) {
@@ -111,18 +120,18 @@ function assertFetchHost(url) {
   }
 }
 
-async function fetchPublicPage(url) {
-  let res = await fetchOnce(url);
+async function fetchPublicPage(url, counter) {
+  let res = await fetchOnce(url, counter);
   assertFetchHost(res.finalUrl);
   if (enrich.isAgeCheckUrl(res.finalUrl)) {
     // ブラウザで「同意する」を押すのと同じ declared=yes の URL を1回辿る
     try {
-      await fetchOnce(enrich.ageGateUrl(url));
+      await fetchOnce(enrich.ageGateUrl(url), counter);
     } catch (e) {
       if (e.name === "BlockedError") throw e;
       // ゲート側の失敗は致命的でない (本体の再取得結果で判定する)
     }
-    res = await fetchOnce(url);
+    res = await fetchOnce(url, counter);
     assertFetchHost(res.finalUrl);
     if (enrich.isAgeCheckUrl(res.finalUrl)) {
       throw namedError("BlockedError", "年齢確認を通過できませんでした: " + url);
@@ -133,40 +142,17 @@ async function fetchPublicPage(url) {
   return res;
 }
 
-/* ---- オフスクリーンでの解析 ---- */
+/*
+ * ---- HTML の解析 ----
+ * パーサ (lib/parse.js) は DOMParser を使わず文字列処理だけで完結する
+ * ため、オフスクリーンドキュメントは使わずワーカー内で直接呼ぶ
+ * (監査 F6: offscreen 権限の削除)。
+ */
 
-async function ensureOffscreen() {
-  const url = chrome.runtime.getURL("offscreen.html");
-  let contexts = [];
-  try {
-    contexts = await chrome.runtime.getContexts({
-      contextTypes: ["OFFSCREEN_DOCUMENT"],
-      documentUrls: [url],
-    });
-  } catch (e) {
-    /* getContexts が無い環境では作成を試みる */
-  }
-  if (contexts && contexts.length) return;
-  await chrome.offscreen.createDocument({
-    url: "offscreen.html",
-    reasons: [chrome.offscreen.Reason.DOM_PARSER],
-    justification:
-      "FANZA / DLsite の公開詳細ページの HTML を解析して拡張メタを取り出すため",
-  });
-}
+const parseLib = self.__lcParse;
 
-async function parseViaOffscreen(source, html) {
-  await ensureOffscreen();
-  const resp = await chrome.runtime.sendMessage({
-    type: "LC_PARSE_REQUEST",
-    source,
-    html,
-  });
-  if (!resp) throw namedError("FetchError", "パーサから応答がありません");
-  if (!resp.ok) {
-    throw namedError(resp.errorName || "FetchError", resp.message || "解析に失敗しました");
-  }
-  return resp.result;
+async function parseDetailPage(source, html) {
+  return parseLib.parseBySource(source, html);
 }
 
 /* ---- 詳細収集の1ステップ ---- */
@@ -176,10 +162,11 @@ let ticking = false;
 async function enrichOne(store, settings, work) {
   const label = work.source + "/" + work.work_id + " 「" + work.title + "」";
   const url = enrich.detailUrlFor(work);
+  const counter = { requests: 0 };
   try {
     if (!url) throw namedError("FetchError", "詳細 URL がありません");
-    const { html } = await fetchPublicPage(url);
-    const parsed = await parseViaOffscreen(work.source, html);
+    const { html } = await fetchPublicPage(url, counter);
+    const parsed = await parseDetailPage(work.source, html);
     await store.applyEnrichResult(work.key, parsed);
     settings.doneToday += 1;
     settings.lastRunAt = model.nowIso();
@@ -200,6 +187,8 @@ async function enrichOne(store, settings, work) {
         label + ": " + e.message;
     }
   }
+  settings.requestsToday =
+    (settings.requestsToday || 0) + counter.requests;
   await enrich.saveSettings(chrome.storage.local, settings);
 }
 
@@ -210,6 +199,8 @@ async function tick() {
     const settings = await enrich.loadSettings(chrome.storage.local);
     if (!settings.enabled || settings.suspended) return;
     if (settings.doneToday >= settings.dailyMax) return;
+    // 日次上限はリクエスト総数でも判定する (年齢確認の往復や失敗分を含む)
+    if ((settings.requestsToday || 0) >= settings.dailyMax) return;
     const store = await getStore();
     const work = await store.nextEnrichWork();
     if (!work) return;
