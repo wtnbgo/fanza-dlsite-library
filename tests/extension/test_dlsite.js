@@ -5,6 +5,10 @@
 * テキスト由来タイトルの整形 (cleanTitleText) を検証する。
 * 末尾に種別ラベルが独立したセグメントとして付いた場合だけ
 * 取り除き、それ以外はタイトルを一切変更しないことが契約。
+* あわせて、区切りなし連結への対処 (pickTitleLeaf /
+* stripEvidencedSegments) も検証する。どちらも 2026-12-07 に
+* 実地で確認された混入例 (同人: [種別][タイトル][サークル名]、
+* DLsite: [タイトル][サークル名][種別]) が契約の中心。
 *
 * 実行 (リポジトリのルートから):
 * node --test tests/extension/test_dlsite.js
@@ -103,6 +107,109 @@ test("stripCreatorSegment: 同人向けにもそのまま使える (種別ラベ
     D.stripCreatorSegment("どうやら僕は コミック", "ひやしまくら"),
     "どうやら僕は コミック"
   );
+});
+
+test("pickTitleLeaf: 同人の実例 ([種別][タイトル][サークル名] が別リーフ)", () => {
+  const leaves = [
+    "コミック",
+    "どうやら僕は「性欲があることが異常すぎて死ぬほど心配される世界線」にやってきたらしい",
+    "ひやしまくら",
+  ];
+  assert.equal(
+    D.pickTitleLeaf(leaves, {
+      creator: "ひやしまくら",
+      typeLabels: ["コミック", "ゲーム", "動画", "ボイス", "CG"],
+    }),
+    "どうやら僕は「性欲があることが異常すぎて死ぬほど心配される世界線」にやってきたらしい"
+  );
+});
+
+test("pickTitleLeaf: DLsite の実例 ([タイトル][サークル名][マンガ・CG] が別リーフ)", () => {
+  const leaves = ["小野塚先輩はわるいひと", "駄菓子屋", "マンガ・CG"];
+  // 種別リーフは基本ラベルの「・」連結も含めて収集する
+  assert.deepEqual(D.collectTypeLeaves(leaves, D.TITLE_TYPE_LABELS), ["マンガ・CG"]);
+  assert.equal(
+    D.pickTitleLeaf(leaves, {
+      creator: "駄菓子屋",
+      typeLabels: D.collectTypeLeaves(leaves, D.TITLE_TYPE_LABELS),
+    }),
+    "小野塚先輩はわるいひと"
+  );
+});
+
+test("pickTitleLeaf: 日付・割引・価格リーフは長くても選ばない", () => {
+  const leaves = ["2025/12/01", "50%OFF", "¥1,980", "日常ものがたり", "かみか堂"];
+  assert.equal(
+    D.pickTitleLeaf(leaves, { creator: "かみか堂", typeLabels: [] }),
+    "日常ものがたり"
+  );
+  // 候補がチップしかなければ空を返す (フォールバック側に委ねる)
+  assert.equal(
+    D.pickTitleLeaf(["2025年12月1日", "ダウンロード"], { creator: "", typeLabels: [] }),
+    ""
+  );
+  assert.equal(D.pickTitleLeaf([], { creator: "", typeLabels: [] }), "");
+});
+
+test("stripEvidencedSegments: 同人の実例 (区切りなし [種別][タイトル][サークル名])", () => {
+  assert.equal(
+    D.stripEvidencedSegments(
+      "コミックどうやら僕は「性欲があることが異常すぎて死ぬほど心配される世界線」にやってきたらしいひやしまくら",
+      { creator: "ひやしまくら", headLabels: ["コミック"] }
+    ),
+    "どうやら僕は「性欲があることが異常すぎて死ぬほど心配される世界線」にやってきたらしい"
+  );
+});
+
+test("stripEvidencedSegments: DLsite の実例 (区切りなし [タイトル][サークル名][種別])", () => {
+  assert.equal(
+    D.stripEvidencedSegments("小野塚先輩はわるいひと駄菓子屋マンガ・CG", {
+      creator: "駄菓子屋",
+      tailLabels: ["マンガ・CG"],
+    }),
+    "小野塚先輩はわるいひと"
+  );
+});
+
+test("stripEvidencedSegments: 裏付けのない文字列は落とさない", () => {
+  // 種別チップがカードに無い場合、タイトル末尾の「ゲーム」は保持する
+  assert.equal(
+    D.stripEvidencedSegments("放課後ゲーム", { creator: "", tailLabels: [] }),
+    "放課後ゲーム"
+  );
+  assert.equal(
+    D.stripEvidencedSegments("学園ゲーム", { creator: "駄菓子屋", tailLabels: [] }),
+    "学園ゲーム"
+  );
+  // サークル名がタイトル本文の一部として続く場合は保持する
+  assert.equal(
+    D.stripEvidencedSegments("ひやしまくらの日常", { creator: "ひやしまくら" }),
+    "ひやしまくらの日常"
+  );
+  assert.equal(
+    D.stripEvidencedSegments("僕のひやしまくら", { creator: "ひやしまくら" }),
+    "僕のひやしまくら"
+  );
+  assert.equal(
+    D.stripEvidencedSegments("ひやしまくらんち", { creator: "ひやしまくら" }),
+    "ひやしまくらんち"
+  );
+  // サークル名がタイトル中央にあるだけなら触らない
+  assert.equal(
+    D.stripEvidencedSegments("日常ひやしまくら物語", { creator: "ひやしまくら" }),
+    "日常ひやしまくら物語"
+  );
+  // ラベル単独・creator 単独だけの文字列はそのまま返す
+  assert.equal(
+    D.stripEvidencedSegments("コミック", { creator: "", headLabels: ["コミック"] }),
+    "コミック"
+  );
+  assert.equal(
+    D.stripEvidencedSegments("ひやしまくら", { creator: "ひやしまくら" }),
+    "ひやしまくら"
+  );
+  assert.equal(D.stripEvidencedSegments("", { creator: "x" }), "");
+  assert.equal(D.stripEvidencedSegments(null, { creator: "x" }), "");
 });
 
 test("cleanTitleText: ラベルでないタイトルは変更しない", () => {

@@ -117,6 +117,33 @@
     return container;
   }
 
+  // コンテナ内のリーフテキスト (テキストノード) を文書順に集める。
+  // カードの子要素はそれぞれ独立したテキストノード列になるため、
+  // アンカー全体の textContent (区切りなし連結) と違い、要素単位で
+  // タイトル/サークル名/種別を分離できる
+  function leafTextsOf(container) {
+    const out = [];
+    if (!container || !document.createTreeWalker) return out;
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const p = node.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        const tag = p.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return node.nodeValue && node.nodeValue.trim()
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_REJECT;
+      },
+    });
+    let n;
+    while ((n = walker.nextNode())) {
+      out.push(n.nodeValue.replace(/\s+/g, " ").trim());
+    }
+    return out;
+  }
+
   function extractCategory(cat, rows) {
     for (const a of workAnchors()) {
       const href = a.getAttribute("href") || "";
@@ -147,17 +174,33 @@
         }
       }
 
-      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
-      // 最後にリンクテキスト。テキスト由来のものは、末尾の種別ラベルと
-      // このカード自身のサークル名が独立セグメントで混入することが
-      // あるため、lib/dlsite.js の cleanTitleText で整形する
-      // (alt はそのまま使う)
-      const cleanTitle = (window.__lcDlsite && window.__lcDlsite.cleanTitleText) ||
-        ((s) => String(s || "").trim());
+      // タイトル: サムネイルの alt を最優先。次にカード内のリーフ
+      // テキストから選ぶ (lib/dlsite.js の pickTitleLeaf: サークル名・
+      // 種別・日付等を除いた最長リーフ)。リスト表示の行ではアンカーの
+      // textContent が [タイトル][サークル名][種別] と区切りなしに
+      // 連結してしまうため、要素単位で分離できるリーフ選定を
+      // アンカー文言より先に試す。最後の手段として title 属性 /
+      // リンクテキストを使い、その場合は同一カード内で裏付けのある
+      // 文字列 (このカードのサークル名と、独立リーフとして実在した
+      // 種別ラベル) だけを端から落としてから、従来のセグメント単位の
+      // 整形 (cleanTitleText) にかける (alt はそのまま使う)
+      const D = window.__lcDlsite || {};
+      const cleanTitle = D.cleanTitleText || ((s) => String(s || "").trim());
+      const leaves = leafTextsOf(container);
+      const typeLeaves = D.collectTypeLeaves
+        ? D.collectTypeLeaves(leaves, D.TITLE_TYPE_LABELS || [])
+        : [];
+      const evidenced = (s) =>
+        D.stripEvidencedSegments
+          ? D.stripEvidencedSegments(s, { creator, tailLabels: typeLeaves })
+          : s;
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
-      if (!title) title = cleanTitle(a.getAttribute("title") || "", creator);
-      if (!title) title = cleanTitle(a.textContent || "", creator);
+      if (!title && D.pickTitleLeaf) {
+        title = D.pickTitleLeaf(leaves, { creator, typeLabels: typeLeaves });
+      }
+      if (!title) title = cleanTitle(evidenced(a.getAttribute("title") || ""), creator);
+      if (!title) title = cleanTitle(evidenced(a.textContent || ""), creator);
 
       // 購入日: 行内にあればそれを、無ければ前の日付見出しから
       let purchaseDate = C.normaliseDate(container.textContent);

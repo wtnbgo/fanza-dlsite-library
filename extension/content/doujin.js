@@ -108,6 +108,33 @@
     return container;
   }
 
+  // コンテナ内のリーフテキスト (テキストノード) を文書順に集める。
+  // カードの子要素はそれぞれ独立したテキストノード列になるため、
+  // アンカー全体の textContent (区切りなし連結) と違い、要素単位で
+  // 形式ラベル/タイトル/サークル名を分離できる
+  function leafTextsOf(container) {
+    const out = [];
+    if (!container || !document.createTreeWalker) return out;
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const p = node.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        const tag = p.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return node.nodeValue && node.nodeValue.trim()
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_REJECT;
+      },
+    });
+    let n;
+    while ((n = walker.nextNode())) {
+      out.push(n.nodeValue.replace(/\s+/g, " ").trim());
+    }
+    return out;
+  }
+
   function extractItems(rows) {
     for (const a of itemAnchors()) {
       const href = a.getAttribute("href") || "";
@@ -139,17 +166,36 @@
         }
       }
 
-      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
-      // 最後にリンクテキスト。テキスト由来のものは、このアイテム自身の
-      // サークル名が独立セグメントで混入することがあるため、
-      // lib/dlsite.js の stripCreatorSegment で除く (alt はそのまま使う。
+      // タイトル: サムネイルの alt を最優先。次にカード内のリーフ
+      // テキストから選ぶ (lib/dlsite.js の pickTitleLeaf: 形式ラベル・
+      // サークル名・日付等を除いた最長リーフ)。アンカーの textContent
+      // は [形式ラベル][タイトル][サークル名] と区切りなしに連結して
+      // しまうため、要素単位で分離できるリーフ選定をアンカー文言より
+      // 先に試す。最後の手段として title 属性 / リンクテキストを使い、
+      // その場合は同一カード内で裏付けのある文字列 (このアイテム
+      // 自身のサークル名と、独立リーフとして実在した形式ラベル) だけ
+      // を端から落としてから、従来のセグメント単位の除去
+      // (stripCreatorSegment) にかける (alt はそのまま使う。
       // DLsite の種別ラベル除去は同人には適用しない)
-      const stripCreator = (window.__lcDlsite && window.__lcDlsite.stripCreatorSegment) ||
+      const D = window.__lcDlsite || {};
+      const stripCreator = D.stripCreatorSegment ||
         ((s) => String(s || "").trim());
+      const leaves = leafTextsOf(container);
+      const leafFormat = FORMAT_LABELS.find((l) => leaves.includes(l)) || "";
+      const evidenced = (s) =>
+        D.stripEvidencedSegments
+          ? D.stripEvidencedSegments(s, {
+              creator,
+              headLabels: leafFormat ? [leafFormat] : [],
+            })
+          : s;
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
-      if (!title) title = stripCreator(a.getAttribute("title") || "", creator);
-      if (!title) title = stripCreator(a.textContent || "", creator);
+      if (!title && D.pickTitleLeaf) {
+        title = D.pickTitleLeaf(leaves, { creator, typeLabels: FORMAT_LABELS });
+      }
+      if (!title) title = stripCreator(evidenced(a.getAttribute("title") || ""), creator);
+      if (!title) title = stripCreator(evidenced(a.textContent || ""), creator);
 
       const containerText = container.textContent || "";
       const format = matchFormat(containerText);
