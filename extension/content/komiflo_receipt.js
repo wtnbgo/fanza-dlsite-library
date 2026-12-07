@@ -1,0 +1,187 @@
+"use strict";
+/*
+ * Komiflo 購入明細 (auth.komiflo.com/settings/receipt/store) 収集
+ *
+ * ストア側には購入日が表示されないため、購入日はここで復元する。
+ * 注文一覧の各注文について詳細モーダルを開き、注文日 (YYYY/MM/DD) と
+ * 明細内の全作品タイトルを読み取る。タイトルはストア側と完全一致する
+ * ため、{title, date} の列を内蔵アプリへ送り、タイトル完全一致で
+ * komiflo 作品の purchase_date に適用する (同タイトルが複数注文に
+ * あれば最も古い日付。突き合わせ自体は lib/komiflo.js + lib/store.js)。
+ *
+ * 読み取り専用: モーダルの開閉とページ内の移動だけを行い、購入・
+ * 設定変更・ダウンロードは行わない。明細にあって蔵書に無いタイトルや、
+ * 明細に無い作品があっても異常ではない (結果に件数を出す)。
+ */
+(function () {
+  const C = window.__lcCore;
+  if (!C) return;
+  const SOURCE = "komiflo_receipt";
+  const DATE_RE = /(\d{4})\/(\d{1,2})\/(\d{1,2})/;
+  const MAX_ORDERS = 200;
+
+  function cleanText(el) {
+    return el ? (el.textContent || "").replace(/\s+/g, " ").trim() : "";
+  }
+
+  function isVisible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const st = window.getComputedStyle(el);
+    return st.display !== "none" && st.visibility !== "hidden";
+  }
+
+  // 「詳細」を含むクリック可能要素 (注文ごとの明細ボタン) を文書順に集める
+  function detailTriggers() {
+    const out = [];
+    for (const el of document.querySelectorAll('a, button, [role="button"]')) {
+      if (!isVisible(el)) continue;
+      const t = cleanText(el);
+      if (t && t.length <= 12 && /詳細/.test(t)) out.push(el);
+    }
+    return out;
+  }
+
+  // トリガーを含む注文行 (日付テキストを含む階層) を探す
+  function orderRowOf(trigger) {
+    let node = trigger;
+    for (let i = 0; i < 6 && node.parentElement; i++) {
+      node = node.parentElement;
+      if (DATE_RE.test(node.textContent || "")) return node;
+    }
+    return trigger.parentElement || trigger;
+  }
+
+  function dateIn(text) {
+    const m = DATE_RE.exec(text || "");
+    return m ? m[0] : "";
+  }
+
+  function findModal() {
+    const candidates = document.querySelectorAll(
+      '[role="dialog"], [class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"]'
+    );
+    for (const el of candidates) {
+      if (isVisible(el) && cleanText(el)) return el;
+    }
+    return null;
+  }
+
+  async function waitForModal() {
+    for (let waited = 0; waited < 8000; waited += 300) {
+      C.checkCancelled();
+      const modal = findModal();
+      if (modal) return modal;
+      await C.sleep(300);
+    }
+    return null;
+  }
+
+  async function closeModal(modal) {
+    let closed = false;
+    for (const el of modal.querySelectorAll('a, button, [role="button"], span')) {
+      const t = cleanText(el);
+      if (t === "閉じる" || t === "×" || t === "✕" || /close/i.test(el.getAttribute("class") || "")) {
+        el.click();
+        closed = true;
+        break;
+      }
+    }
+    if (!closed) {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
+      );
+    }
+    for (let waited = 0; waited < 4000; waited += 300) {
+      if (!findModal()) return;
+      await C.sleep(300);
+    }
+  }
+
+  // モーダル内のテキスト行から作品タイトルらしいものを拾う。
+  // 価格・日付・ラベル・ボタン文言など、タイトルでない行を除外する。
+  const NOT_TITLE_RE =
+    /(¥|円|合計|小計|消費税|注文|購入日|お支払い|ポイント|クーポン|閉じる|タイトル|商品名|作品名|明細|領収|Komiflo|komiflo)/;
+  function titlesInModal(modal) {
+    const titles = [];
+    const push = (text) => {
+      const t = (text || "").replace(/\s+/g, " ").trim();
+      if (!t || t.length > 200) return;
+      if (DATE_RE.test(t) || NOT_TITLE_RE.test(t)) return;
+      if (!titles.includes(t)) titles.push(t);
+    };
+    const items = modal.querySelectorAll(
+      'li, [class*="item"], [class*="Item"], [class*="title"], [class*="Title"], tr'
+    );
+    for (const el of items) {
+      if (el.children.length <= 3) push(el.textContent);
+    }
+    if (!titles.length) {
+      // 構造から拾えなければ、モーダル全文を行に割って拾う
+      for (const line of (modal.innerText || "").split("\n")) push(line);
+    }
+    return titles;
+  }
+
+  async function collect() {
+    C.checkStopConditions(document, location.href);
+    const pairs = [];
+    let orders = 0;
+    let skipped = 0;
+
+    for (let i = 0; i < MAX_ORDERS; i++) {
+      C.checkCancelled();
+      const triggers = detailTriggers();
+      if (i >= triggers.length) break;
+      const trigger = triggers[i];
+      const row = orderRowOf(trigger);
+      const rowDate = dateIn(row ? row.textContent : "");
+      trigger.click();
+      const modal = await waitForModal();
+      if (!modal) {
+        skipped += 1;
+        continue;
+      }
+      const date = dateIn(modal.textContent) || rowDate;
+      const titles = titlesInModal(modal);
+      if (date && titles.length) {
+        for (const title of titles) pairs.push({ title, date });
+        orders += 1;
+      } else {
+        skipped += 1;
+      }
+      C.reportProgress(
+        SOURCE,
+        "購入明細 " + (i + 1) + "件目を処理… (タイトル " + pairs.length + "件)",
+        pairs.length
+      );
+      await closeModal(modal);
+      await C.pace(900);
+    }
+
+    if (orders === 0) {
+      throw new C.StopError(
+        "注文の詳細を1件も読めませんでした。購入明細の一覧が表示されているか確認してください。"
+      );
+    }
+    const resp = await C.applyReceiptDates(pairs);
+    if (!resp) {
+      throw new C.StopError("内蔵アプリへの適用ができませんでした。拡張機能を再読み込みしてから再実行してください。");
+    }
+    return (
+      "完了: 購入明細 " + orders + "件の注文から " + pairs.length + "タイトルを読み、" +
+      "蔵書の Komiflo 作品 " + resp.matched + "件にタイトルが一致、" +
+      resp.updated + "件の購入日を更新しました。" +
+      (resp.unmatchedTitles && resp.unmatchedTitles.length
+        ? "明細にあって蔵書に無いタイトル " + resp.unmatchedTitles.length + "件。"
+        : "") +
+      (resp.undatedWorks
+        ? "明細に無く購入日が空のままの作品 " + resp.undatedWorks + "件 (並び順は取り込み日で担保されます)。"
+        : "") +
+      (skipped ? "読み取れなかった注文 " + skipped + "件。" : "")
+    );
+  }
+
+  C.listenForStart(SOURCE, "Komiflo 購入明細", collect);
+})();

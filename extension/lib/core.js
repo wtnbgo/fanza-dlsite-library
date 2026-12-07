@@ -266,6 +266,37 @@
     });
   }
 
+  function sendToWorker(message) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(message, (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) resolve(null);
+          else resolve(resp);
+        });
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  /*
+   * 描画済みページから集めた詳細情報 (拡張メタ) を内蔵アプリへ適用する。
+   * バックグラウンド fetch では読めないページ (Komiflo 等) 用。
+   * 失敗したら null を返す。
+   */
+  function applyEnrichment(entries, note) {
+    return sendToWorker({ type: "LC_APPLY_ENRICHMENT", entries, note });
+  }
+
+  /*
+   * Komiflo 購入明細の {title, date} 列をサービスワーカーへ渡し、
+   * タイトル完全一致で komiflo 作品の購入日に適用してもらう。
+   * 失敗したら null を返す。
+   */
+  function applyReceiptDates(pairs) {
+    return sendToWorker({ type: "LC_APPLY_RECEIPT_DATES", pairs });
+  }
+
   // 取り込み結果を完了サマリに添える文言
   function importSummary(imp) {
     if (!imp) {
@@ -344,6 +375,8 @@
     reportProgress,
     saveResult,
     importRows,
+    applyEnrichment,
+    applyReceiptDates,
     importSummary,
     runCollection,
     listenForStart,

@@ -1,0 +1,226 @@
+"use strict";
+/*
+ * Komiflo 対応のテスト (Node)。
+ *
+ * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、購入明細の
+ *   タイトル→日付の突き合わせ: 完全一致・重複時は最も古い日付・
+ *   一致しない明細/作品の扱い)
+ * - 実データ (data/komiflo_mycontents.csv、git 管理外) の取り込み:
+ *   24件が入り、購入明細の日付マップを適用すると 7件に購入日が付く
+ * - Komiflo 作品がバックグラウンド詳細収集キューから除外されること
+ * - 作品ページ収集の適用 (extra / 表紙 / 拡張メタ)
+ *
+ * 実行 (リポジトリのルートから):
+ *   node --test tests/extension/test_komiflo.js
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const model = require("../../extension/lib/model.js");
+const K = require("../../extension/lib/komiflo.js");
+const { createStore } = require("../../extension/lib/store.js");
+const { createMemoryBackend } = require("./memory_backend.js");
+
+const KOMIFLO_CSV = path.join(
+  __dirname, "..", "..", "data", "komiflo_mycontents.csv"
+);
+
+function newStore() {
+  return createStore(createMemoryBackend());
+}
+
+function work(source, workId, title, purchaseDate) {
+  return {
+    key: model.workKey(source, workId),
+    source,
+    work_id: workId,
+    title,
+    purchase_date: purchaseDate || null,
+  };
+}
+
+test("stripSignedUrl: 署名クエリを落とし、無署名 URL はそのまま", () => {
+  const signed =
+    "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg?exp=1899999999&sig=deadbeef";
+  assert.equal(
+    K.stripSignedUrl(signed),
+    "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg"
+  );
+  const plain = "https://t.komiflo.com/images/contents/ab12cd.jpg";
+  assert.equal(K.stripSignedUrl(plain), plain);
+  assert.equal(K.stripSignedUrl("http://t.komiflo.com/x.jpg?sig=1"), null);
+  assert.equal(K.stripSignedUrl(""), null);
+  assert.equal(K.stripSignedUrl(null), null);
+});
+
+test("buildReceiptDateMap: 同タイトルは最も古い日付、無効な行は無視", () => {
+  const map = K.buildReceiptDateMap([
+    { title: "作品A", date: "2024/05/01" },
+    { title: "作品A", date: "2023/01/15" },
+    { title: "作品A", date: "2025/12/31" },
+    { title: "作品B", date: "2023年7月21日" },
+    { title: "", date: "2023/01/01" },
+    { title: "作品C", date: "日付なし" },
+  ]);
+  assert.equal(map.get("作品A"), "2023-01-15");
+  assert.equal(map.get("作品B"), "2023-07-21");
+  assert.equal(map.size, 2);
+});
+
+test("matchReceiptDates: 完全一致・最も古い日付・未一致の切り分け", () => {
+  const works = [
+    work("komiflo", "101", "作品A", null),
+    work("komiflo", "102", "作品B", "2024-01-01"), // 明細の方が古い → 更新
+    work("komiflo", "103", "作品C", "2020-01-01"), // 明細の方が新しい → 保持
+    work("komiflo", "104", "作品D", null), // 明細に無い → 空のまま
+    work("dlsite", "RJ1", "作品A", null), // 他ソースは対象外
+  ];
+  const pairs = [
+    { title: "作品A", date: "2023/03/03" },
+    { title: "作品B", date: "2022/02/02" },
+    { title: "作品C", date: "2021/06/06" },
+    { title: "作品Z", date: "2020/01/01" }, // 蔵書に無いタイトル
+  ];
+  const plan = K.matchReceiptDates(works, pairs);
+  assert.equal(plan.matchedWorks, 3);
+  assert.deepEqual(plan.unmatchedTitles, ["作品Z"]);
+  assert.equal(plan.undatedWorks, 1); // 作品D
+  const byTitle = new Map(plan.updates.map((u) => [u.title, u.purchase_date]));
+  assert.equal(byTitle.get("作品A"), "2023-03-03");
+  assert.equal(byTitle.get("作品B"), "2022-02-02");
+  assert.ok(!byTitle.has("作品C")); // 既存の方が古いので更新しない
+  assert.equal(plan.updates.length, 2);
+});
+
+test("実データ CSV: 24件 import → 明細適用で 7件に購入日", async (t) => {
+  if (!fs.existsSync(KOMIFLO_CSV)) {
+    t.skip("実データがありません: data/komiflo_mycontents.csv");
+    return;
+  }
+  const text = fs.readFileSync(KOMIFLO_CSV, "utf-8");
+  const rows = model.parseCsv(text);
+  assert.equal(rows.length, 24);
+  // 明細の日付マップは CSV の purchase_date 列 (突き合わせ済み) から作る
+  const pairs = rows
+    .filter((r) => r.purchase_date)
+    .map((r) => ({ title: r.title, date: r.purchase_date }));
+  assert.equal(pairs.length, 7);
+
+  const store = newStore();
+  // 目録収集の再現: 購入日は空で取り込む
+  const catalogRows = rows.map((r) => ({ ...r, purchase_date: "" }));
+  const result = await store.importRows(catalogRows);
+  assert.deepEqual(result, { added: 24, updated: 0, skipped: 0 });
+  const st = await store.stats();
+  assert.equal(st.total, 24);
+  assert.deepEqual(st.per_source, { komiflo: 24 });
+
+  const sample = await store.getWorkBySourceId("komiflo", "871");
+  assert.equal(sample.category, "book");
+  assert.equal(sample.purchase_date, null);
+
+  const applied = await store.applyReceiptDates(pairs);
+  assert.equal(applied.matched, 7);
+  assert.equal(applied.updated, 7);
+  assert.deepEqual(applied.unmatchedTitles, []);
+  assert.equal(applied.undatedWorks, 17);
+
+  const dated = await store.getWorkBySourceId("komiflo", "871");
+  assert.equal(dated.purchase_date, "2023-07-21");
+  const undated = await store.getWorkBySourceId("komiflo", "2070");
+  assert.equal(undated.purchase_date, null);
+
+  // 再適用しても (同日なので) 更新は増えない
+  const again = await store.applyReceiptDates(pairs);
+  assert.equal(again.updated, 0);
+  assert.equal(again.matched, 7);
+});
+
+test("Komiflo はバックグラウンド詳細収集キューの対象外", async (t) => {
+  if (!fs.existsSync(KOMIFLO_CSV)) {
+    t.skip("実データがありません: data/komiflo_mycontents.csv");
+    return;
+  }
+  const store = newStore();
+  await store.importCsvText(fs.readFileSync(KOMIFLO_CSV, "utf-8"));
+  await store.importRows([
+    {
+      source: "dlsite",
+      work_id: "RJ000001",
+      title: "DLsite作品",
+      creator: "",
+      category: "book",
+      purchase_date: "2020-01-01",
+    },
+  ]);
+  // komiflo 24件は全て未収集だが、キューに出るのは dlsite だけ
+  const next = await store.nextEnrichWork();
+  assert.equal(next.source, "dlsite");
+  await store.recordEnrichFailure(next.key, true);
+  assert.equal(await store.nextEnrichWork(), null);
+  const qs = await store.enrichQueueStats();
+  assert.equal(qs.unenriched, 25); // 未収集の総数には komiflo も含まれる
+});
+
+test("作品ページ収集の適用: extra・表紙・発売日・タグが入る", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1995",
+      title: "タイトル",
+      creator: "著者",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/1995",
+    },
+  ]);
+  const result = await store.applyEnrichment(
+    [
+      {
+        source: "komiflo",
+        work_id: "1995",
+        release_date: "2026-05-08",
+        cover_url:
+          "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg",
+        extra: {
+          "ページ数": "450",
+          "出版社名": "出版社",
+          "レーベル": "レーベル名",
+          "種類": "単行本",
+          "ファイル形式": "PDF",
+        },
+        meta_tags: ["タグ1", "タグ2"],
+      },
+    ],
+    "テスト"
+  );
+  assert.deepEqual(result, { applied: 1, missing: 0 });
+  const w = await store.getWorkBySourceId("komiflo", "1995");
+  assert.equal(w.release_date, "2026-05-08");
+  assert.equal(w.page_count, 450); // extra の「ページ数」から
+  assert.equal(w.extra["出版社名"], "出版社");
+  assert.equal(w.extra["レーベル"], "レーベル名");
+  assert.equal(w.extra["種類"], "単行本");
+  assert.equal(
+    w.cover_url,
+    "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg"
+  );
+  assert.deepEqual(w.meta_tags, ["タグ1", "タグ2"]);
+  assert.ok(w.enriched_at);
+  // export の往復でも extra が保持される
+  const exported = JSON.parse(await store.exportJson());
+  assert.equal(exported.works[0].extra["出版社名"], "出版社");
+});
+
+test("normaliseRow: extra は文字列の組だけ通す", () => {
+  const row = model.normaliseRow({
+    source: "komiflo",
+    work_id: "1",
+    title: "t",
+    extra: { "ページ数": 450, "空": "", "出版社名": "社" },
+  });
+  assert.deepEqual(row.extra, { "ページ数": "450", "出版社名": "社" });
+});

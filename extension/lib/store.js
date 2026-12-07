@@ -25,13 +25,17 @@
     typeof module !== "undefined" && module.exports
       ? require("./model.js")
       : root.__lcModel;
-  const api = factory(model);
+  const komiflo =
+    typeof module !== "undefined" && module.exports
+      ? require("./komiflo.js")
+      : root.__lcKomiflo;
+  const api = factory(model, komiflo);
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
     root.__lcStore = api;
   }
-})(typeof self !== "undefined" ? self : this, function (model) {
+})(typeof self !== "undefined" ? self : this, function (model, komiflo) {
   const MAX_ATTEMPTS = 5;
   const EXPORT_FORMAT = "fanza-dlsite-library/1";
 
@@ -143,6 +147,7 @@
             series: row.series,
             release_date: row.release_date,
             page_count: row.page_count,
+            extra: row.extra ? { ...row.extra } : {},
             enriched_at: row.enriched_at != null ? row.enriched_at : null,
             read_status: row.read_status !== undefined ? row.read_status : "未読",
             note: row.note !== undefined ? row.note : "",
@@ -169,6 +174,7 @@
           if (row.series != null) rec.series = row.series;
           if (row.release_date != null) rec.release_date = row.release_date;
           if (row.page_count != null) rec.page_count = row.page_count;
+          if (row.extra) rec.extra = { ...(rec.extra || {}), ...row.extra };
           rec.last_seen_at = now;
           if (row.meta_tags.length) rec.meta_tags = dedupe(row.meta_tags);
           await backend.put("works", rec);
@@ -250,6 +256,8 @@
           series: w.series,
           release_date: w.release_date,
           page_count: w.page_count,
+          extra:
+            w.extra && Object.keys(w.extra).length ? { ...w.extra } : undefined,
           enriched_at: w.enriched_at,
           read_status: w.read_status,
           note: w.note,
@@ -501,6 +509,17 @@
         if (entry.series) rec.series = String(entry.series);
         if (entry.release_date) rec.release_date = String(entry.release_date);
         if (entry.purchase_date) rec.purchase_date = String(entry.purchase_date);
+        if (entry.cover_url) {
+          const u = model.sanitiseUrl(String(entry.cover_url));
+          if (u) rec.cover_url = u;
+        }
+        // extra (出版社名・レーベル・種類 等のソース固有項目) はマージする
+        if (entry.extra && typeof entry.extra === "object") {
+          rec.extra = { ...(rec.extra || {}) };
+          for (const [k, v] of Object.entries(entry.extra)) {
+            if (v != null && v !== "") rec.extra[String(k)] = String(v);
+          }
+        }
         let pageCount = entry.page_count;
         if (
           (pageCount == null || pageCount === "") &&
@@ -528,7 +547,10 @@
 
     /* ---- 詳細収集 (公開ページ) のキュー管理 ---- */
 
-    // 次に収集する未収集作品。順序は実効日 (購入日 ?? 取り込み日) の新しい順
+    // 次に収集する未収集作品。順序は実効日 (購入日 ?? 取り込み日) の新しい順。
+    // Komiflo は詳細ページが SPA + bot 保護でバックグラウンド fetch では
+    // 読めないため、このキューの対象外 (作品ページを開いたときの
+    // コンテンツスクリプトが詳細収集を担う)。
     async function nextEnrichWork() {
       const works = await allWorks();
       const attempts = await backend.getAll("enrich_attempts");
@@ -536,7 +558,7 @@
         attempts.filter((a) => a.gave_up).map((a) => a.work_key)
       );
       const pending = works.filter(
-        (w) => !w.enriched_at && !gaveUp.has(w.key)
+        (w) => !w.enriched_at && w.source !== "komiflo" && !gaveUp.has(w.key)
       );
       if (!pending.length) return null;
       const sorted = model.sortWorks(pending, "purchase_date", "desc");
@@ -569,6 +591,35 @@
       }
       await backend.put("works", rec);
       await backend.delete("enrich_attempts", workKey);
+    }
+
+    /*
+     * Komiflo 購入明細のタイトル→日付を、タイトル完全一致で komiflo 作品の
+     * purchase_date に適用する。同タイトルが複数注文にあれば最も古い日付。
+     * 明細に無い作品は購入日なしのまま (並び順は added_at で担保する)。
+     */
+    async function applyReceiptDates(pairs, note = "") {
+      if (!komiflo) throw new Error("komiflo ライブラリが読み込まれていません");
+      const works = await allWorks();
+      const plan = komiflo.matchReceiptDates(works, pairs);
+      for (const u of plan.updates) {
+        const work = await backend.get("works", u.key);
+        if (work) {
+          await backend.put("works", { ...work, purchase_date: u.purchase_date });
+        }
+      }
+      await recordSyncRun("enrichment", {
+        source: "komiflo",
+        note: note || "Komiflo 購入明細から購入日を適用",
+        added: 0,
+        updated: plan.updates.length,
+      });
+      return {
+        updated: plan.updates.length,
+        matched: plan.matchedWorks,
+        unmatchedTitles: plan.unmatchedTitles,
+        undatedWorks: plan.undatedWorks,
+      };
     }
 
     async function enrichQueueStats() {
@@ -609,6 +660,7 @@
       setMetaTags,
       updateWork,
       applyEnrichment,
+      applyReceiptDates,
       nextEnrichWork,
       recordEnrichFailure,
       applyEnrichResult,

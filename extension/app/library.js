@@ -405,6 +405,13 @@ async function openDetail(key) {
     kv("発売日", work.release_date),
     kv("シリーズ", work.series),
     kv("ページ数", work.page_count),
+    // ソース固有項目 (Komiflo の出版社名・レーベル・種類 等)。
+    // 「ページ数」は専用項目で表示済みなので除く
+    ...(work.extra
+      ? Object.entries(work.extra)
+          .filter(([k, v]) => k !== "ページ数" && v != null && v !== "")
+          .map(([k, v]) => kv(k, v))
+      : []),
     kv("既読状態", work.read_status),
     kv("拡張メタ", work.enriched_at ? "収集済み (" + work.enriched_at + ")" : "未収集"),
     kv("取り込み日", work.added_at || work.first_seen_at),
@@ -792,6 +799,12 @@ async function renderEnrichPanel() {
       "未収集 " + queue.unenriched + " 件 / 本日 " + settings.doneToday +
       " 件収集 (上限 " + settings.dailyMax + " 件) / 対象外 (販売停止等) " +
       queue.gave_up + " 件")
+  );
+  box.appendChild(
+    el("div", { class: "note" },
+      "Komiflo は自動収集の対象外です (詳細ページが SPA + bot 保護のため)。" +
+      "作品ページを開いてポップアップの「詳細を収集」で取り込みます。" +
+      "未収集の件数には Komiflo 分も含まれます。")
   );
   if (settings.suspended) {
     box.appendChild(

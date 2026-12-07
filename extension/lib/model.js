@@ -14,11 +14,12 @@ module.exports = api;
 root.__lcModel = api;
 }
 })(typeof self!== "undefined"? self: this, function () {
-const SOURCES = ["fanza_books", "fanza_doujin", "dlsite"];
+const SOURCES = ["fanza_books", "fanza_doujin", "dlsite", "komiflo"];
 const SOURCE_LABELS = {
 fanza_books: "FANZAブックス",
 fanza_doujin: "FANZA同人",
 dlsite: "DLsite",
+komiflo: "Komiflo",
 };
 const READ_STATUSES = ["未読", "読書中", "読了"];
 
@@ -141,6 +142,14 @@ meta_tags: splitTags(row.meta_tags),
 page_count: parsePageCount(row.page_count),
 };
 if ("user_tags" in row) out.user_tags = splitTags(row.user_tags);
+// extra (出版社名・レーベル等のソース固有項目) は文字列の組だけ通す
+if (row.extra && typeof row.extra === "object" && !Array.isArray(row.extra)) {
+const extra = {};
+for (const [k, v] of Object.entries(row.extra)) {
+if (v != null && v!== "") extra[String(k)] = String(v);
+}
+if (Object.keys(extra).length) out.extra = extra;
+}
 for (const optional of ["read_status", "note", "enriched_at"]) {
 if (optional in row && row[optional]!= null && row[optional]!== "") {
 out[optional] = String(row[optional]);

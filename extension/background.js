@@ -13,6 +13,7 @@
  */
 importScripts(
   "lib/model.js",
+  "lib/komiflo.js",
   "lib/store.js",
   "lib/idb_backend.js",
   "lib/parse.js",
@@ -192,6 +193,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         note: "拡張機能の目録収集から取り込み",
         kind: "import",
       });
+      sendResponse({ ok: true, ...result });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
+    return true;
+  }
+
+  if (msg.type === "LC_APPLY_ENRICHMENT") {
+    // 描画済みページのコンテンツスクリプトが集めた詳細 (Komiflo 作品ページ等)
+    (async () => {
+      const store = await getStore();
+      const result = await store.applyEnrichment(msg.entries || [], msg.note || "");
+      sendResponse({ ok: true, ...result });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
+    return true;
+  }
+
+  if (msg.type === "LC_APPLY_RECEIPT_DATES") {
+    // Komiflo 購入明細のタイトル→日付を komiflo 作品の購入日に適用する
+    (async () => {
+      const store = await getStore();
+      const result = await store.applyReceiptDates(msg.pairs || []);
       sendResponse({ ok: true, ...result });
     })().catch((e) =>
       sendResponse({ ok: false, message: String((e && e.message) || e) })

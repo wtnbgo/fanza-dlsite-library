@@ -48,6 +48,24 @@
     <button data-source="dlsite" disabled>収集開始</button>
   </div>
 
+  <div class="source" id="src-komiflo">
+    <div class="name">Komiflo (購入一覧)</div>
+    <div class="page">store.komiflo.com/item/list/mycontents</div>
+    <button data-source="komiflo" disabled>収集開始</button>
+  </div>
+
+  <div class="source" id="src-komiflo_item">
+    <div class="name">Komiflo (この作品の詳細)</div>
+    <div class="page">store.komiflo.com/item/{作品ID} — 作品ページを開いた状態で押すと、その作品の詳細情報 (発売日・ページ数・タグ・表紙) を取り込みます</div>
+    <button data-source="komiflo_item" disabled>詳細を収集</button>
+  </div>
+
+  <div class="source" id="src-komiflo_receipt">
+    <div class="name">Komiflo (購入明細から購入日)</div>
+    <div class="page">auth.komiflo.com/settings/receipt/store — 注文ごとの明細を開き、タイトルと注文日を突き合わせて購入日を取り込みます</div>
+    <button data-source="komiflo_receipt" disabled>収集開始</button>
+  </div>
+
   <div id="status"></div>
   <div id="last"></div>
 

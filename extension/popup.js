@@ -11,6 +11,9 @@ const SOURCE_MATCHERS = [
   { source: "fanza_books", test: (u) => u.startsWith("https://book.dmm.co.jp/shelf") },
   { source: "fanza_doujin", test: (u) => u.startsWith("https://www.dmm.co.jp/dc/-/mylibrary") },
   { source: "dlsite", test: (u) => u.startsWith("https://play.dlsite.com/") },
+  { source: "komiflo_receipt", test: (u) => u.startsWith("https://auth.komiflo.com/settings/receipt/store") },
+  { source: "komiflo", test: (u) => u.startsWith("https://store.komiflo.com/item/list/mycontents") },
+  { source: "komiflo_item", test: (u) => /^https:\/\/store\.komiflo\.com\/item\/\d+/.test(u) },
 ];
 
 let activeTabId = null;
@@ -80,7 +83,7 @@ async function init() {
     }
   }
   if (!activeSource) {
-    setStatus("対象ページが開かれていません。FANZAブックス本棚 / FANZA同人マイライブラリ / DLsite Play のいずれかを開いてください。");
+    setStatus("対象ページが開かれていません。FANZAブックス本棚 / FANZA同人マイライブラリ / DLsite Play / Komiflo 購入一覧・作品ページ・購入明細 のいずれかを開いてください。");
   } else {
     setStatus("対象ページを開いています。そのまま収集開始できます。");
   }

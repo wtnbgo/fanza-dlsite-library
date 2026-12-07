@@ -45,6 +45,11 @@
    */
   function detailUrlFor(work) {
     const workId = work.work_id;
+    // Komiflo の詳細ページは SPA + bot 保護で fetch では読めないため、
+    // バックグラウンド収集の対象外 (キュー側でも除外している)。
+    if (work.source === "komiflo") {
+      return null;
+    }
     if (work.source === "fanza_doujin") {
       return "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=" + workId + "/";
     }
