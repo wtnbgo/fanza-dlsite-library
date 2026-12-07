@@ -618,10 +618,12 @@ async function runCatalogStep(source, stepLabel) {
  * 購入日 (購入済み欄) のようにログイン時の表示でしか出ない項目も
  * そのまま取れる。
  *
- * ソースごとの下準備 (温め):
- * - Komiflo: 新規タブで作品ページを直接開くと空ページ・404 に
- *   なることが実地で分かっているため、まず購入一覧を表示した
- *   同じタブから遷移する (タブがストア外にいる場合のみ温め直す)
+ * ソースごとの下準備:
+ * - Komiflo: 他のソースと同じく作品ページへ直接遷移する。事前の
+ *   温めはしない。ただし作品がサイトのエラーページに落ちた場合に
+ *   限り、その作品だけ購入一覧を表示して温めてから入り直し、
+ *   1回だけ再試行する (オンデマンド温め。再試行でも落ちたら
+ *   失敗として記録し、次の作品では温め直さない)
  * - DMM (ブックス・同人): 年齢確認に落ちたら、ブラウザで
  *   「同意する」を押すのと同じ declared=yes の URL を1回辿って
  *   作品ページへ入り直す
@@ -649,38 +651,40 @@ const KOMIFLO_LIST_URL = "https://store.komiflo.com/item/list/mycontents";
 
 const DETAIL_STEP_TIMEOUT_MS = 180 * 1000; // 1件の LC_DONE 待ちの上限 (最終防波堤)
 const DETAIL_SETTLE_MS = 800; // 作品ページ到着後、開始までの短い描画待ち
-const DETAIL_WARMUP_SETTLE_MS = 3000; // Komiflo の温め後、作品ページへ移るまでの待ち
+const DETAIL_WARMUP_SETTLE_MS = 3000; // Komiflo のオンデマンド温め後、作品ページへ移るまでの待ち
 const DETAIL_ERROR_URL_MS = 10 * 1000; // エラーページ・ログイン壁に留まったら次へ進む/中断するまでの時間
 const DETAIL_STALL_MS = 120 * 1000; // 1件がこの時間進まなければ停滞とみなす
 const DETAIL_MAX_RECREATIONS = 2; // 停滞復旧でのタブ再作成の上限
 const DETAIL_JOB_LIMIT = 500; // 1回のジョブで処理する対象の上限
 
-// タブを開く (作り直す) ときの最初の遷移先。Komiflo は購入一覧、
-// DMM は年齢確認ゲート経由 (着地は作品ページ)、DLsite は作品ページ。
+// タブを開く (作り直す) ときの最初の遷移先。全ソースとも作品
+// ページへ直接遷移する (Komiflo の事前の温めはしない)。DMM は
+// 年齢確認ゲート経由 (着地は作品ページ)。
 function detailWarmUrlFor(item) {
-  if (item.source === "komiflo") return KOMIFLO_LIST_URL;
   if (item.source === "fanza_books" || item.source === "fanza_doujin") {
     return enrich.ageGateUrl(item.detail_url);
   }
   return item.detail_url;
 }
 
-// 温め遷移の着地先 (読み込み完了の判定に使う)
+// 最初の遷移の着地先 (読み込み完了の判定に使う)
 function detailWarmLandingFor(item) {
-  if (item.source === "komiflo") return KOMIFLO_LIST_URL;
   return item.detail_url;
 }
 
 /*
  * 停滞復旧: 固まったタブを閉じて (表示中のアラートも一緒に消える)、
- * 次の作品向けの温め遷移で新しいタブを開き直す。登録簿は新しい
- * タブへ付け替える。呼び出し側は、固まった作品を失敗として記録
- * してから次の作品へ進む。
+ * 次の作品ページへ直接遷移する新しいタブを開き直す (Komiflo でも
+ * 購入一覧での温め直しはしない)。登録簿は新しいタブへ付け替える。
+ * 呼び出し側は、固まった作品を失敗として記録してから、次の作品が
+ * ある場合にだけこれを呼ぶ。
  */
 async function recreateDetailTab(sup, nextItem) {
   const oldTabId = sup.tabId;
-  const url = nextItem ? detailWarmUrlFor(nextItem) : KOMIFLO_LIST_URL;
-  const newTab = await chrome.tabs.create({ url, active: true });
+  const newTab = await chrome.tabs.create({
+    url: detailWarmUrlFor(nextItem),
+    active: true,
+  });
   sup.tabId = newTab.id;
   await jobRegistry.register(DETAIL_JOB_SOURCE, sup.jobId, newTab.id);
   if (oldTabId != null && oldTabId !== newTab.id) {
@@ -691,18 +695,11 @@ async function recreateDetailTab(sup, nextItem) {
     }
   }
   try {
-    await waitForTabComplete(
-      newTab.id,
-      nextItem ? detailWarmLandingFor(nextItem) : null
-    );
+    await waitForTabComplete(newTab.id, detailWarmLandingFor(nextItem));
   } catch (e) {
     /* 読み込み待ちが失敗しても、次の作品の遷移と開始で吸収する */
   }
-  await sleepMs(
-    nextItem && nextItem.source === "komiflo"
-      ? DETAIL_WARMUP_SETTLE_MS
-      : TAB_SETTLE_MS
-  );
+  await sleepMs(TAB_SETTLE_MS);
 }
 
 // 対象リストと作品ごとの結果から、ソース別 + 合計のサマリを作る
@@ -773,9 +770,10 @@ function finishDetailRunInterrupted(items, resultsByKey, message) {
 }
 
 /*
- * 作品1件のステップを監視付きで実行する。タブを作品ページへ遷移
- * させ (Komiflo は必要なら購入一覧で温めてから)、到着を確認して
- * LC_START (単品モード) を送り、作品ごとの LC_DONE を待つ。
+ * 作品1件のステップを監視付きで実行する。タブを作品ページへ直接
+ * 遷移させ、到着を確認して LC_START (単品モード) を送り、作品
+ * ごとの LC_DONE を待つ。Komiflo の作品がエラーページに落ちた
+ * 場合だけ、購入一覧で温めてからその作品を1回だけ再試行する。
  * 監視の判断は tourWatchdogAction に委ねる。
  * 戻り値:
  * - { kind: "done", result }: LC_DONE が届いた (result はコレクターの結果)
@@ -806,34 +804,15 @@ async function superviseDetailItemStep(sup, item) {
       error = e;
     }
   );
-  const stepStart = Date.now();
+  let stepStart = Date.now();
   let started = false; // LC_START を送れたか
   let gated = false; // 年齢確認ゲートを辿ったか
+  let warmedRetry = false; // Komiflo のオンデマンド温め+再試行を使ったか
   let errorSince = 0;
   let blockedSince = 0;
   let ageSince = 0;
 
-  // Komiflo は、タブがストア外にいる場合だけ購入一覧で温め直す
-  // (ストア内の作品ページからの直接遷移は安定している)
-  if (item.source === "komiflo") {
-    let host = "";
-    try {
-      const cur = await chrome.tabs.get(sup.tabId);
-      host = new URL(cur.url || "").host;
-    } catch (e) {
-      /* タブが取れなければ温めから始める */
-    }
-    if (host !== "store.komiflo.com") {
-      try {
-        await chrome.tabs.update(sup.tabId, { url: KOMIFLO_LIST_URL });
-        await waitForTabComplete(sup.tabId, KOMIFLO_LIST_URL);
-      } catch (e) {
-        /* 読み込み待ちが失敗しても、作品ページへの遷移で吸収する */
-      }
-      await sleepMs(DETAIL_WARMUP_SETTLE_MS);
-    }
-  }
-  // 作品ページへ遷移する (温めで既に着いている場合はそのまま)
+  // 作品ページへ遷移する (既に着いている場合はそのまま)
   try {
     const cur = await chrome.tabs.get(sup.tabId);
     if (
@@ -945,6 +924,29 @@ async function superviseDetailItemStep(sup, item) {
       stallMs: DETAIL_STALL_MS,
     });
     if (action === "recover-error") {
+      if (item.source === "komiflo" && !warmedRetry) {
+        // Komiflo のオンデマンド温め: エラーページに落ちた作品だけ、
+        // 購入一覧を表示して温めてから作品ページへ入り直し、1回だけ
+        // 再試行する。再試行でも落ちたら失敗として記録する (同じ
+        // 作品で二度は温めない。次の作品はまた直接遷移から始める)
+        warmedRetry = true;
+        started = false;
+        errorSince = 0;
+        stepStart = Date.now(); // 再試行分に停滞判定の起点を移す
+        try {
+          await chrome.tabs.update(sup.tabId, { url: KOMIFLO_LIST_URL });
+          await waitForTabComplete(sup.tabId, KOMIFLO_LIST_URL);
+        } catch (e) {
+          /* 読み込み待ちが失敗しても、作品ページへの遷移で吸収する */
+        }
+        await sleepMs(DETAIL_WARMUP_SETTLE_MS);
+        try {
+          await chrome.tabs.update(sup.tabId, { url: item.detail_url });
+        } catch (e) {
+          /* タブが消えている場合は待機側のタブ削除監視が settle する */
+        }
+        continue;
+      }
       cancelDoneWaiter(DETAIL_JOB_SOURCE);
       return {
         kind: "item-failed",
@@ -965,8 +967,8 @@ async function superviseDetailItemStep(sup, item) {
 }
 
 /*
- * 詳細収集の本体: タブを1つ開いて最初の作品向けに温め、作品ページを
- * 順に開いて1件ずつ収集し、作品ごとの結果を集計して返す。
+ * 詳細収集の本体: タブを1つ開いて最初の作品ページから順に開いて
+ * 1件ずつ収集し、作品ごとの結果を集計して返す。
  * URL を組み立てられない作品 (DLsite の BJ 等) はタブを開かずに
  * スキップとして数える。タブはこのステップが所有し、終了時
  * (完了・失敗・強制終了) に必ず閉じる (停滞復旧で作り直した場合は、
@@ -1015,9 +1017,7 @@ async function runDetailItemsStep(items, store) {
       } catch (e) {
         /* 読み込み待ちが失敗しても、各作品の遷移と開始で吸収する */
       }
-      await sleepMs(
-        first.source === "komiflo" ? DETAIL_WARMUP_SETTLE_MS : TAB_SETTLE_MS
-      );
+      await sleepMs(TAB_SETTLE_MS);
       for (let i = 0; i < visitItems.length; i++) {
         const item = visitItems[i];
         // 強制終了で登録簿が消えていたら、それ以上進めない
@@ -1077,16 +1077,18 @@ async function runDetailItemsStep(items, store) {
           await store.recordEnrichFailure(item.key, false);
           sup.recreations += 1;
           const nextItem = visitItems[i + 1] || null;
-          await setJobStatus({
-            step: "詳細収集",
-            message:
-              "詳細収集の応答が止まったため、タブを作り直して再開します (" +
-              sup.recreations +
-              "/" +
-              DETAIL_MAX_RECREATIONS +
-              ")…",
-          });
-          await recreateDetailTab(sup, nextItem);
+          if (nextItem) {
+            await setJobStatus({
+              step: "詳細収集",
+              message:
+                "詳細収集の応答が止まったため、タブを作り直して再開します (" +
+                sup.recreations +
+                "/" +
+                DETAIL_MAX_RECREATIONS +
+                ")…",
+            });
+            await recreateDetailTab(sup, nextItem);
+          }
         }
       }
       return summariseDetailRun(items, resultsByKey);
