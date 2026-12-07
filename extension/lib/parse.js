@@ -8,8 +8,10 @@
  * サービスワーカー・Node テストのどこでも同じコードが動く。
  *
  * - DMM (FANZA同人 / FANZAブックス): 作品情報は <dt>ラベル</dt><dd>値</dd>
- *   の並びで出るため、ラベル文字列で引く。ブックスの購入日は公開ページに
- *   出ないので、結果には決して含めない。
+ *   の並びで出るため、ラベル文字列で引く。ブックスの購入日は公開ページには
+ *   出ないが、ログイン済みで取得した HTML に購入済みブロックが含まれて
+ *   いれば、その「購入日」も抽出して結果に含める (公開ページでは含まれない)。
+ *   ブックスの「カテゴリー」は種別 (category) として返す (ブックスのみ)。
  * - DLsite: 作品ページの SSR ペイロード (devalue 形式) を解決する。
  *   発売日は release_date (Unix 時刻)、シリーズは title.title_name、
  *   ジャンルは genres の genre_name 群 (custom_genres は混入物なので使わない)。
@@ -144,6 +146,40 @@
     return out;
   }
 
+  /*
+   * ログイン済みページの購入済みブロックから購入日を取り出す。
+   * 「購入済み」マーカーの直後 (短い範囲) にある「購入日」の値だけを
+   * 対象とし、無関係な箇所の「購入日」表記には反応しない。公開ページ
+   * にはブロック自体が無いため、その場合は null を返す。
+   */
+  const PURCHASED_MARKER = "購入済み";
+  const PURCHASE_LABEL = "購入日";
+  const PURCHASE_WINDOW = 300;
+  const PURCHASE_VALUE_WINDOW = 40;
+
+  function purchaseDateIn(text) {
+    let from = 0;
+    for (;;) {
+      const marker = text.indexOf(PURCHASED_MARKER, from);
+      if (marker === -1) return null;
+      const near = text.slice(marker, marker + PURCHASE_WINDOW);
+      const label = near.indexOf(PURCHASE_LABEL);
+      if (label !== -1) {
+        const after = near.slice(
+          label + PURCHASE_LABEL.length,
+          label + PURCHASE_LABEL.length + PURCHASE_VALUE_WINDOW
+        );
+        const found =
+          dateValue(after) ||
+          dateValue(
+            after.replace(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/, "$1/$2/$3")
+          );
+        if (found) return found;
+      }
+      from = marker + 1;
+    }
+  }
+
   function parseDmm(html) {
     const info = dmmInfoMap(html);
     if (Object.keys(info).length === 0) {
@@ -156,6 +192,8 @@
     if ("配信開始日" in info) {
       result.release_date = dateValue(textOf(info["配信開始日"]));
     }
+    const purchaseDate = purchaseDateIn(textOf(html));
+    if (purchaseDate) result.purchase_date = purchaseDate;
     if ("ページ数" in info) {
       const m = /(\d[\d,]*)/.exec(textOf(info["ページ数"]));
       if (m) result.page_count = parseInt(m[1].replace(/,/g, ""), 10);
@@ -180,7 +218,15 @@
   }
 
   function parseBooks(html) {
-    return parseDmm(html);
+    const result = parseDmm(html);
+    // 「カテゴリー」はブックスの種別 (category) として返す。
+    // 同人の種別はマイライブラリ一覧由来のため、ここでは扱わない。
+    const info = dmmInfoMap(html);
+    if ("カテゴリー" in info) {
+      const category = textOf(info["カテゴリー"]);
+      if (category) result.category = category;
+    }
+    return result;
   }
 
   /* ---- DLsite ---- */

@@ -60,6 +60,77 @@ test("books b915awnmg03127", (t) => {
   assert.equal(result.meta_tags[result.meta_tags.length - 1], "即ハメ");
   // 購入日は公開ページに出ないため、結果に含まれない
   assert.ok(!("purchase_date" in result));
+  // カテゴリーはブックスの種別として取れる
+  assert.equal(result.category, "アダルトマンガ単行本");
+});
+
+/* ---- ブックス: ログイン済みページの購入日とカテゴリー ---- */
+
+function booksHtml(purchasedBlock) {
+  return (
+    "<html><body>" +
+    (purchasedBlock || "") +
+    "<dl>" +
+    "<dt>シリーズ名</dt><dd>テストシリーズ</dd>" +
+    "<dt>カテゴリー</dt><dd>アダルトマンガ単行本</dd>" +
+    '<dt>ジャンル</dt><dd><a href="#">恋愛</a><a href="#">美少女</a></dd>' +
+    "<dt>ページ数</dt><dd>167ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2025/02/03 00:00</dd>" +
+    "</dl>" +
+    "</body></html>"
+  );
+}
+
+test("books ログイン済みページ: 購入済みブロックから購入日を取る", () => {
+  const html = booksHtml(
+    '<div><p>この作品は購入済みです</p><p>購入日 2026/12/04 20:49</p>' +
+      '<a href="#">ブラウザで読む</a></div>'
+  );
+  const result = P.parseBooks(html);
+  assert.equal(result.purchase_date, "2026-12-04");
+  assert.equal(result.category, "アダルトマンガ単行本");
+  assert.equal(result.release_date, "2025-02-03");
+  assert.equal(result.page_count, 167);
+  assert.equal(result.series, "テストシリーズ");
+});
+
+test("books ログイン済みページ: 購入日が和文表記でも取る", () => {
+  const html = booksHtml(
+    "<div><p>この作品は購入済みです</p><p>購入日：2026年12月4日</p></div>"
+  );
+  const result = P.parseBooks(html);
+  assert.equal(result.purchase_date, "2026-12-04");
+});
+
+test("books 購入済みブロックが無ければ購入日は含まれない", () => {
+  const result = P.parseBooks(booksHtml(""));
+  assert.ok(!("purchase_date" in result));
+  // 他の項目は通常通り取れる
+  assert.equal(result.release_date, "2025-02-03");
+  assert.equal(result.category, "アダルトマンガ単行本");
+});
+
+test("books 購入済みマーカーが無ければ購入日表記があっても採用しない", () => {
+  const html = booksHtml("<div><p>購入日 2026/12/04 20:49</p></div>");
+  const result = P.parseBooks(html);
+  assert.ok(!("purchase_date" in result));
+});
+
+test("doujin: カテゴリーは取らず、購入済みマーカーだけでは購入日も取らない", () => {
+  const html =
+    "<html><body>" +
+    "<div><p>この作品は購入済みです</p></div>" +
+    "<dl>" +
+    "<dt>カテゴリー</dt><dd>コミック</dd>" +
+    '<dt>ジャンル</dt><dd><a href="#">学園もの</a></dd>' +
+    "<dt>ページ数</dt><dd>87ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2026/09/28 00:00</dd>" +
+    "</dl>" +
+    "</body></html>";
+  const result = P.parseDoujin(html);
+  assert.ok(!("category" in result));
+  assert.ok(!("purchase_date" in result));
+  assert.equal(result.release_date, "2026-09-28");
 });
 
 test("books b104atint02405 (Python 版と一致すること)", (t) => {

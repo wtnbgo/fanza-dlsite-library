@@ -270,6 +270,86 @@ test("詳細収集キュー: 実効日順・失敗上限・結果適用", async 
   assert.equal(await store.nextEnrichWork(), null);
 });
 
+test("詳細収集キュー: 収集済みブックスでも購入日・カテゴリーが欠ければ再対象になる", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_books", work_id: "b0000000001", title: "A", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900" },
+    { source: "fanza_doujin", work_id: "d_000001", title: "C", creator: "", category: "", purchase_date: "", added_at: "2026-05-01T00:00:00+0900" },
+    { source: "fanza_books", work_id: "b0000000003", title: "D", creator: "", category: "", purchase_date: "2026-02-02", added_at: "2026-04-01T00:00:00+0900" },
+    { source: "fanza_books", work_id: "b0000000002", title: "B", creator: "", category: "アダルトマンガ単行本", purchase_date: "2026-01-01", added_at: "2026-06-01T00:00:00+0900" },
+  ]);
+
+  // A: 購入日もカテゴリーも無いまま収集が成功しても、再対象のままになり、
+  // 試行として数えられる (成功扱いで試行回数が消えない)
+  const a = await store.nextEnrichWork();
+  assert.equal(a.work_id, "b0000000001");
+  await store.applyEnrichResult(a.key, {
+    release_date: "2025-02-03",
+    page_count: 167,
+    series: "シリーズ",
+    meta_tags: ["タグ"],
+  });
+  const aWork = await store.getWork(a.key);
+  assert.ok(aWork.enriched_at);
+  assert.equal(aWork.purchase_date, null);
+  assert.equal((await store.enrichQueueStats()).attempted, 1);
+  const aAgain = await store.nextEnrichWork();
+  assert.equal(aAgain.work_id, "b0000000001");
+
+  // A: 購入日とカテゴリーが取れれば完了し、試行回数も消える
+  await store.applyEnrichResult(a.key, {
+    release_date: "2025-02-03",
+    purchase_date: "2026-12-04",
+    category: "アダルトマンガ単行本",
+  });
+  const aDone = await store.getWork(a.key);
+  assert.equal(aDone.purchase_date, "2026-12-04");
+  assert.equal(aDone.category, "アダルトマンガ単行本");
+  assert.equal((await store.enrichQueueStats()).attempted, 0);
+
+  // C: 同人は購入日が無くても収集済みなら対象外。カテゴリーも適用されない
+  const c = await store.nextEnrichWork();
+  assert.equal(c.work_id, "d_000001");
+  await store.applyEnrichResult(c.key, {
+    release_date: "2026-09-28",
+    category: "コミック",
+  });
+  const cWork = await store.getWork(c.key);
+  assert.equal(cWork.category, "");
+
+  // D: 購入日はあるがカテゴリーが欠けているブックスも再対象で、
+  // カテゴリーが埋まれば完了する
+  const d = await store.nextEnrichWork();
+  assert.equal(d.work_id, "b0000000003");
+  await store.applyEnrichResult(d.key, { category: "アダルトマンガ単行本" });
+  assert.equal((await store.getWork(d.key)).category, "アダルトマンガ単行本");
+
+  // B: 購入日・カテゴリーともにあるブックスは、収集済みになれば対象外
+  const b = await store.nextEnrichWork();
+  assert.equal(b.work_id, "b0000000002");
+  await store.applyEnrichResult(b.key, { release_date: "2025-11-14" });
+  assert.equal(await store.nextEnrichWork(), null);
+  assert.equal((await store.enrichQueueStats()).unenriched, 0);
+});
+
+test("詳細収集キュー: 再対象のブックスも試行上限で gave_up になる", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_books", work_id: "b0000000009", title: "E", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900" },
+  ]);
+  const e = await store.nextEnrichWork();
+  // 購入日が取れないまま成功すると試行1回分として数えられる
+  await store.applyEnrichResult(e.key, { release_date: "2025-01-01" });
+  assert.equal((await store.enrichQueueStats()).unenriched, 1);
+  for (let i = 0; i < 3; i++) {
+    const r = await store.recordEnrichFailure(e.key, false);
+    assert.equal(r.gave_up, false);
+  }
+  const r5 = await store.recordEnrichFailure(e.key, false);
+  assert.equal(r5.gave_up, true);
+  assert.equal(await store.nextEnrichWork(), null);
+});
+
 test("export の往復で件数と本棚が一致する", async (t) => {
   const text = loadExport(t);
   if (text === null) return;

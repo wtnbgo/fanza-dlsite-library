@@ -855,6 +855,7 @@
           tooLong(entry.series) ||
           tooLong(entry.release_date) ||
           tooLong(entry.purchase_date) ||
+          tooLong(entry.category) ||
           tooLong(entry.cover_url) ||
           (entry.extra &&
             typeof entry.extra === "object" &&
@@ -879,6 +880,10 @@
         if (entry.series) rec.series = String(entry.series);
         if (entry.release_date) rec.release_date = String(entry.release_date);
         if (entry.purchase_date) rec.purchase_date = String(entry.purchase_date);
+        // カテゴリーはブックスの種別としてのみ適用する (目録では常に空)
+        if (work.source === "fanza_books" && entry.category) {
+          rec.category = String(entry.category);
+        }
         if (entry.cover_url) {
           const u = model.sanitiseCoverUrl(String(entry.cover_url));
           if (u) rec.cover_url = u;
@@ -921,15 +926,22 @@
     // Komiflo は詳細ページが SPA + bot 保護でバックグラウンド fetch では
     // 読めないため、このキューの対象外 (作品ページを開いたときの
     // コンテンツスクリプトが詳細収集を担う)。
+    // ブックスは購入日とカテゴリーが詳細ページでしか取れないため、
+    // 収集済み (enriched_at あり) でもどちらかが欠けていれば再収集の
+    // 対象にする (試行上限で打ち切るのは他の失敗と同じ)。
     async function nextEnrichWork() {
       const works = await allWorks();
       const attempts = await backend.getAll("enrich_attempts");
       const gaveUp = new Set(
         attempts.filter((a) => a.gave_up).map((a) => a.work_key)
       );
-      const pending = works.filter(
-        (w) => !w.enriched_at && w.source !== "komiflo" && !gaveUp.has(w.key)
-      );
+      const pending = works.filter((w) => {
+        if (w.source === "komiflo" || gaveUp.has(w.key)) return false;
+        if (!w.enriched_at) return true;
+        return (
+          w.source === "fanza_books" && (!w.purchase_date || !w.category)
+        );
+      });
       if (!pending.length) return null;
       const sorted = model.sortWorks(pending, "purchase_date", "desc");
       return sorted[0];
@@ -954,13 +966,29 @@
       const rec = { ...work };
       if (parsed.series != null) rec.series = parsed.series;
       if (parsed.release_date != null) rec.release_date = parsed.release_date;
+      // 購入日は取れた場合のみ書き込む (空で既存値を消さない)
+      if (parsed.purchase_date) rec.purchase_date = parsed.purchase_date;
+      // カテゴリーはブックスの種別としてのみ適用する (目録では常に空)
+      if (rec.source === "fanza_books" && parsed.category) {
+        rec.category = parsed.category;
+      }
       if (parsed.page_count != null) rec.page_count = parsed.page_count;
       rec.enriched_at = model.nowIso();
       if (parsed.meta_tags && parsed.meta_tags.length) {
         rec.meta_tags = dedupe(parsed.meta_tags);
       }
       await backend.put("works", rec);
-      await backend.delete("enrich_attempts", workKey);
+      if (
+        rec.source === "fanza_books" &&
+        (!rec.purchase_date || !rec.category)
+      ) {
+        // 購入日・カテゴリーが埋まらないブックス作品は再収集対象のままに
+        // なるため、成功扱いで試行回数を消さず、失敗と同様に数えて
+        // 上限で打ち切れるようにする
+        await recordEnrichFailure(workKey, false);
+      } else {
+        await backend.delete("enrich_attempts", workKey);
+      }
     }
 
     /*
@@ -1030,7 +1058,13 @@
       const works = await allWorks();
       const attempts = await backend.getAll("enrich_attempts");
       return {
-        unenriched: works.filter((w) => !w.enriched_at).length,
+        // 未収集の件数には、再収集対象のブックス (収集済みだが購入日・
+        // カテゴリーが欠けているもの) も含める
+        unenriched: works.filter(
+          (w) =>
+            !w.enriched_at ||
+            (w.source === "fanza_books" && (!w.purchase_date || !w.category))
+        ).length,
         gave_up: attempts.filter((a) => a.gave_up).length,
         attempted: attempts.length,
       };
