@@ -15,15 +15,15 @@
  * 再開にはサービスワーカー発行のジョブ ID の照合を通す。
  * 一覧で取れるのは表紙・タイトル・著者・商品リンクのみで、購入日は
  * 無いため空にする。work_id は商品リンク /product/{数字}/{コード}/
- * のコード側。
+ * のコード側。抽出は「全○件」カウンタから辿れる所蔵グリッド内に
+ * 限り、グリッド外の宣伝タイル (立ち読み等) は拾わない (グリッドを
+ * 特定できない場合は文書全体にフォールバックする)。
  */
 (function () {
   const C = window.__lcCore;
   const B = window.__lcBooks;
   if (!C || !B) return;
   const SOURCE = "fanza_books";
-
-  const PRODUCT_RE = /\/product\/\d+\/([a-z0-9]+)\//i;
 
   async function loadJob() {
     const js = C.jobState();
@@ -47,12 +47,55 @@
   }
 
   // 商品リンク (/product/ を含むアンカー) の数。描画完了の目安に使う。
+  // 判定は文書全体を対象にする (描画の安定を見るだけなので、グリッド
+  // 外のリンクが混ざっても差し支えない)。
   function productAnchorCount() {
     let n = 0;
     for (const a of document.querySelectorAll('a[href*="/product/"]')) {
-      if (PRODUCT_RE.test(a.getAttribute("href") || "")) n += 1;
+      if (B.productCodeFromHref(a.getAttribute("href") || "")) n += 1;
     }
     return n;
+  }
+
+  // ルート要素以下にある有効な商品リンクの数
+  function countValidAnchors(root) {
+    let n = 0;
+    for (const a of root.querySelectorAll('a[href*="/product/"]')) {
+      if (B.productCodeFromHref(a.getAttribute("href") || "")) n += 1;
+    }
+    return n;
+  }
+
+  // 「全○件」のカウンタを含むテキストノードの親要素を探す
+  function findCounterElement(doc) {
+    if (!doc.body) return null;
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (/全\s*[\d,]+\s*件/.test(node.nodeValue || "")) {
+        return node.parentElement;
+      }
+    }
+    return null;
+  }
+
+  /*
+   * 所蔵グリッドのルート要素を探す。カウンタ要素から祖先を遡り、
+   * 有効な商品リンクを10件以上含む最初の要素をグリッドとみなす。
+   * 抽出をこの範囲に限ることで、グリッド外の宣伝タイル (無料の
+   * 立ち読み等) を所蔵作品として拾わない。カウンタや該当する祖先が
+   * 見つからなければ null を返し、呼び出し側は文書全体を対象にする
+   * (フォールバック)。
+   */
+  function findGridRoot(doc) {
+    const counter = findCounterElement(doc);
+    if (!counter) return null;
+    let node = counter;
+    for (let i = 0; i < 15 && node && node.nodeType === 1; i++) {
+      if (countValidAnchors(node) >= 10) return node;
+      node = node.parentElement;
+    }
+    return null;
   }
 
   /*
@@ -81,18 +124,22 @@
 
   // 現在の文書から作品行を取り出す (このページで初出のものだけ、
   // 先勝ち)。戻り値は行の配列で、マージは lib/books.js の mergeRows。
+  // 抽出範囲は所蔵グリッド内のみ (グリッドが特定できなければ文書
+  // 全体) とし、グリッド外の宣伝タイルを拾わない。
   function extractPage(doc) {
     const out = [];
     const seen = new Set();
-    const anchors = doc.querySelectorAll('a[href*="/product/"]');
+    const scope = findGridRoot(doc) || doc;
+    const anchors = scope.querySelectorAll('a[href*="/product/"]');
     for (const a of anchors) {
       const href = a.getAttribute("href") || "";
-      const m = href.match(PRODUCT_RE);
-      if (!m) continue;
-      // コードの大文字小文字ゆれでキーが分かれて二重行にならないよう、
-      // 抽出時点で小文字に統一する (lib/model.js の normaliseWorkId と
-      // 同じ規則。ストア側でも同じ正規化がかかる二重防御)
-      const workId = m[1].toLowerCase();
+      // 商品コードの判定と小文字化は lib/books.js の productCodeFromHref
+      // (アンダースコア入りコード dmmmg_3790 等を通し、数字を含まない
+      // "volumes" のようなセグメントは弾く。lib/model.js の
+      // normaliseWorkId と同じく小文字に統一し、ストア側でも同じ
+      // 正規化がかかる二重防御)
+      const workId = B.productCodeFromHref(href);
+      if (!workId) continue;
       if (seen.has(workId)) continue;
       seen.add(workId);
 

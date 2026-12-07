@@ -271,6 +271,27 @@ test("work_id 正規化: ソースごとの正規形 (モデル規則)", () => {
   assert.equal(model.normaliseWorkId("dlsite", "rj001230"), "RJ001230");
 });
 
+test("work_id 検証: ブックスは dmmmg_ 形式を通し、数字なしセグメントを弾く", async () => {
+  // アンダースコア入りの実在コード (dmmmg_NNNN) は取り込める
+  assert.equal(model.isValidWorkId("fanza_books", "dmmmg_3790"), true);
+  assert.equal(model.isValidWorkId("fanza_books", "b915awnmg03127"), true);
+  assert.equal(model.isValidWorkId("fanza_books", "k568agotp04023"), true);
+  assert.equal(model.isValidWorkId("fanza_books", "s152asikr00249"), true);
+  // 数字を含まないセグメント (シリーズページの "volumes" 等) は弾く
+  assert.equal(model.isValidWorkId("fanza_books", "volumes"), false);
+  assert.equal(model.isValidWorkId("fanza_books", "b_awnmg"), false);
+
+  // 取り込みでも同じ判定になる: dmmmg_ は入り、volumes はスキップ
+  const store = newStore();
+  const r = await store.importRows([
+    { source: "fanza_books", work_id: "dmmmg_3790", title: "じょしラク！", creator: "DISTANCE", category: "" },
+    { source: "fanza_books", work_id: "volumes", title: "シリーズページ", creator: "", category: "" },
+  ]);
+  assert.deepEqual(r, { added: 1, updated: 0, skipped: 1 });
+  const work = await store.getWorkBySourceId("fanza_books", "dmmmg_3790");
+  assert.equal(work.title, "じょしラク！");
+});
+
 test("work_id 正規化: ブックスの大文字コードは小文字レコードへ upsert される", async () => {
   const store = newStore();
   const row = (workId) => ({

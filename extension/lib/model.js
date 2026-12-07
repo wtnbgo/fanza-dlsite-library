@@ -47,9 +47,11 @@ const SESSION_PARAM_RE = /(session|token|sid|auth|passwd|password|secret|api[-_]
  * work_id のソース別フォーマット。取り込み時と、URL を組み立てる前に
  * 必ずこのパターンで検証する (監査 F2)。ブックスの商品コードには
  * アンダースコアを含むもの (dmmmg_0408 等) が実在するため許可する。
+ * 実在するコードはいずれも数字を含むため、ブックスは数字を必須とし、
+ * 数字を含まないセグメント (シリーズページの "volumes" 等) を弾く。
  */
 const WORK_ID_PATTERNS = {
-fanza_books: /^[a-z0-9_]+$/,
+fanza_books: /^[a-z0-9_]*\d[a-z0-9_]*$/,
 fanza_doujin: /^d_\d+$/,
 dlsite: /^(RJ|VJ|BJ)\d+$/,
 komiflo: /^\d+$/,

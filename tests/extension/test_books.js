@@ -49,6 +49,46 @@ test("parseTotal: 「全X件」を読む (カンマ区切り対応、無けれ�
   assert.equal(B.parseTotal(null), null);
 });
 
+test("productCodeFromHref: 実在する商品コードの形状を取り出す", () => {
+  // b / k / s + 数字 + 英字 + 数字の形状 (実データの例)
+  assert.equal(
+    B.productCodeFromHref("https://book.dmm.co.jp/product/512999/b158aakn00068/"),
+    "b158aakn00068"
+  );
+  assert.equal(
+    B.productCodeFromHref("/product/1000/k568agotp04023/"),
+    "k568agotp04023"
+  );
+  assert.equal(
+    B.productCodeFromHref("/product/1000/s152asikr00249/"),
+    "s152asikr00249"
+  );
+  // アンダースコア入りの dmmmg_ 形式 (旧正規表現では取りこぼしていた)
+  assert.equal(
+    B.productCodeFromHref("https://book.dmm.co.jp/product/734947/dmmmg_3790/"),
+    "dmmmg_3790"
+  );
+  // 大文字混じりは小文字に統一する
+  assert.equal(
+    B.productCodeFromHref("/product/6062308/B915AWNMG03127/"),
+    "b915awnmg03127"
+  );
+});
+
+test("productCodeFromHref: 商品コードでないリンクは弾く", () => {
+  // シリーズページへのリンク (数字を含まないセグメント)
+  assert.equal(
+    B.productCodeFromHref("https://book.dmm.co.jp/product/6062308/volumes/?tab=purchased"),
+    null
+  );
+  // コード部分が無い・商品リンクでない・空
+  assert.equal(B.productCodeFromHref("/product/6062308/"), null);
+  assert.equal(B.productCodeFromHref("https://book.dmm.co.jp/shelf/"), null);
+  assert.equal(B.productCodeFromHref(""), null);
+  assert.equal(B.productCodeFromHref(null), null);
+  assert.equal(B.productCodeFromHref(undefined), null);
+});
+
 test("expectedPages: ceil(総件数/20)、不明なら null", () => {
   assert.equal(B.expectedPages(669), 34);
   assert.equal(B.expectedPages(20), 1);

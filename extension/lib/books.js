@@ -41,6 +41,24 @@
     return u.href;
   }
 
+  /*
+   * 商品リンクの href から商品コードを取り出す (小文字化して返す)。
+   * 該当しなければ null。
+   * 実在するコードの形状は、英字+数字+英字+数字 (b915awnmg03127、
+   * k568agotp04023、s152asikr00249 等) と、アンダースコア入りの
+   * dmmmg_3790 形式で、いずれも数字を必ず含む。数字を含まない
+   * セグメント (シリーズページへのリンクの "volumes" 等) は商品
+   * コードではないため弾く。
+   */
+  const PRODUCT_PATH_RE = /\/product\/\d+\/([a-z0-9_]+)\//i;
+
+  function productCodeFromHref(href) {
+    const m = String(href || "").match(PRODUCT_PATH_RE);
+    if (!m) return null;
+    const code = m[1].toLowerCase();
+    return /\d/.test(code) ? code : null;
+  }
+
   // 「全X件」の総件数表示を読む (取れなければ null)
   function parseTotal(text) {
     const m = String(text || "").match(/全\s*([\d,]+)\s*件/);
@@ -102,6 +120,7 @@
     MAX_PAGES,
     parsePageParam,
     buildPageUrl,
+    productCodeFromHref,
     parseTotal,
     expectedPages,
     decideAfterPage,
