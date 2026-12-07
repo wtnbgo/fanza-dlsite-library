@@ -3,11 +3,14 @@
  * Komiflo 購入明細 (auth.komiflo.com/settings/receipt/store) 収集
  *
  * ストア側には購入日が表示されないため、購入日はここで復元する。
- * 注文一覧の各注文について詳細モーダルを開き、注文日 (YYYY/MM/DD) と
- * 明細内の全作品タイトルを読み取る。タイトルはストア側と完全一致する
- * ため、{title, date} の列を内蔵アプリへ送り、タイトル完全一致で
- * komiflo 作品の purchase_date に適用する (同タイトルが複数注文に
- * あれば最も古い日付。突き合わせ自体は lib/komiflo.js + lib/store.js)。
+ * 注文一覧の各注文について詳細モーダルを開き、注文日と明細内の
+ * 全作品タイトルを読み取る。注文日はモーダル内に
+ * 「2026 年 12 月 6 日」の和文形式で出る (一覧側は「12 / 6」の
+ * 月 / 日のみで、年は区切り行にしか出ないため使わない)。
+ * タイトルはストア側と完全一致するため、{title, date} の列を
+ * 内蔵アプリへ送り、タイトル完全一致で komiflo 作品の
+ * purchase_date に適用する (同タイトルが複数注文にあれば最も
+ * 古い日付。突き合わせ自体は lib/komiflo.js + lib/store.js)。
  *
  * 読み取り専用: モーダルの開閉とページ内の移動だけを行い、購入・
  * 設定変更・ダウンロードは行わない。明細にあって蔵書に無いタイトルや、
@@ -15,9 +18,9 @@
  */
 (function () {
   const C = window.__lcCore;
-  if (!C) return;
+  const K = window.__lcKomiflo;
+  if (!C || !K) return;
   const SOURCE = "komiflo_receipt";
-  const DATE_RE = /(\d{4})\/(\d{1,2})\/(\d{1,2})/;
   const MAX_ORDERS = 200;
 
   function cleanText(el) {
@@ -43,19 +46,21 @@
     return out;
   }
 
-  // トリガーを含む注文行 (日付テキストを含む階層) を探す
+  // トリガーを含む注文行 (日付らしいテキストを含む階層) を探す。
+  // 一覧の日付は「12 / 6」(月 / 日のみ) のため、判定には年なし表記も
+  // 含む日付らしさのパターンを使う (日付の取り出し自体はモーダル側)。
   function orderRowOf(trigger) {
     let node = trigger;
     for (let i = 0; i < 6 && node.parentElement; i++) {
       node = node.parentElement;
-      if (DATE_RE.test(node.textContent || "")) return node;
+      if (K.containsDateish(node.textContent || "")) return node;
     }
     return trigger.parentElement || trigger;
   }
 
+  // テキストから注文日を取り出し「YYYY-MM-DD」に正規化する (無ければ "")
   function dateIn(text) {
-    const m = DATE_RE.exec(text || "");
-    return m ? m[0] : "";
+    return K.extractReceiptDate(text || "");
   }
 
   function findModal() {
@@ -108,7 +113,8 @@
     const push = (text) => {
       const t = (text || "").replace(/\s+/g, " ").trim();
       if (!t || t.length > 200) return;
-      if (DATE_RE.test(t) || NOT_TITLE_RE.test(t)) return;
+      // 注文日の行 (和文形式・スラッシュ形式とも) はタイトルではない
+      if (K.containsReceiptDate(t) || NOT_TITLE_RE.test(t)) return;
       if (!titles.includes(t)) titles.push(t);
     };
     const items = modal.querySelectorAll(

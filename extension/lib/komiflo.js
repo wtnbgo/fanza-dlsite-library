@@ -9,8 +9,8 @@
  * - 詳細ページは SPA + bot 保護のため、バックグラウンド fetch では
  *   読めない。詳細収集は描画済みページ上のコンテンツスクリプトが担う
  * ここには DOM に依存しない純粋関数 (署名付き URL の処理、一覧の
- * ビューアリンクからの ID 抽出・タイトル選択・終端判定、日付正規化、
- * 明細タイトル→日付の突き合わせ) だけを置く。
+ * ビューアリンクからの ID 抽出・タイトル選択・終端判定・ページネーション、
+ * 日付正規化、明細タイトル→日付の突き合わせ) だけを置く。
  * ブラウザでは self.__lcKomiflo、Node では module.exports として公開する。
  */
 (function (root, factory) {
@@ -115,6 +115,76 @@
   }
 
   /*
+   * 明細ページのテキストから注文日を取り出し、normaliseReceiptDate と
+   * 同じ「YYYY-MM-DD」へ正規化する。明細モーダルの注文日は
+   * 「2026 年 12 月 6 日」の和文形式 (年月日の前後に空白) が主で、
+   * YYYY/MM/DD のスラッシュ形式が予備。どちらも無ければ ""。
+   * 注文一覧の「12 / 6」のような年なし表記は、年が分からないため
+   * 日付として扱わない。
+   */
+  const RECEIPT_DATE_JP_RE = /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/;
+  const RECEIPT_DATE_SLASH_RE = /(\d{4})\/(\d{1,2})\/(\d{1,2})/;
+
+  function extractReceiptDate(text) {
+    if (!text) return "";
+    const m =
+      String(text).match(RECEIPT_DATE_JP_RE) ||
+      String(text).match(RECEIPT_DATE_SLASH_RE);
+    if (!m) return "";
+    const mm = String(m[2]).padStart(2, "0");
+    const dd = String(m[3]).padStart(2, "0");
+    return m[1] + "-" + mm + "-" + dd;
+  }
+
+  /*
+   * テキストに完全な日付 (和文形式またはスラッシュ形式) が含まれるか。
+   * 明細モーダルのタイトル抽出で、日付の行をタイトルと誤認しないために使う。
+   */
+  function containsReceiptDate(text) {
+    if (!text) return false;
+    const s = String(text);
+    return RECEIPT_DATE_JP_RE.test(s) || RECEIPT_DATE_SLASH_RE.test(s);
+  }
+
+  /*
+   * テキストに日付らしい文字列が含まれるか。完全な日付に加え、注文一覧の
+   * 「12 / 6」(月 / 日のみ、年は区切り行にしか出ない) も対象とする。
+   * 注文行 (明細ボタンと日付が並ぶ階層) の判定専用で、年の無い表記を
+   * 日付として取り出す用途には使わない。
+   */
+  const MONTH_DAY_RE = /\d{1,2}\s*\/\s*\d{1,2}/;
+
+  function containsDateish(text) {
+    if (!text) return false;
+    return containsReceiptDate(text) || MONTH_DAY_RE.test(String(text));
+  }
+
+  /*
+   * 購入一覧のページネーション (mycontents への page= つきリンク) から
+   * 最終ページの番号 (0始まり) を求める。該当リンクが1つも無ければ null
+   * (呼び出し側は従来の終端判定に委ねる)。
+   */
+  function maxListPage(hrefs) {
+    let max = null;
+    for (const href of hrefs || []) {
+      if (!href) continue;
+      let url;
+      try {
+        url = new URL(String(href), "https://store.komiflo.com");
+      } catch (e) {
+        continue;
+      }
+      if (url.hostname !== "store.komiflo.com") continue;
+      if (url.pathname !== "/item/list/mycontents") continue;
+      const p = url.searchParams.get("page");
+      if (p === null || !/^\d+$/.test(p)) continue;
+      const n = parseInt(p, 10);
+      if (max === null || n > max) max = n;
+    }
+    return max;
+  }
+
+  /*
    * 明細から読んだ {title, date} の列を、タイトル → 最も古い購入日 の
    * Map にする。同じタイトルが複数注文に現れた場合は最も古い日付が
    * 初回の購入日なので、それを採用する。
@@ -175,7 +245,11 @@
     detailUrlFor,
     pickTitle,
     newIdsAmong,
+    maxListPage,
     normaliseReceiptDate,
+    extractReceiptDate,
+    containsReceiptDate,
+    containsDateish,
     buildReceiptDateMap,
     matchReceiptDates,
   };

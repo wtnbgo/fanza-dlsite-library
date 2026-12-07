@@ -10,9 +10,13 @@
  *    各作品は「今すぐ読む」ビューアリンク
  *    (https://komiflo.com/comics/{id}/1) で識別し、その近傍のテキストから
  *    タイトル (プレーンテキスト) と著者リンクを読む。
- *    終端は「新規の作品 ID が1つも増えないページに到達したこと」で判定
- *    する (サイト側に総件数表示は無く、範囲外の ?page= が先頭ページへ
- *    戻される場合でも既知 ID しか出ないため無限ループにならない)。
+ *    終端は、ページネーションのリンクから分かる最終ページに到達した
+ *    時点で判定する (範囲外の次ページへ遷移すると、空ページの描画待ち
+ *    で長時間固まるため)。リンクから最終ページが分からない場合は
+ *    保険として「新規の作品 ID が1つも増えないページに到達したこと」
+ *    で判定する (サイト側に総件数表示は無く、範囲外の ?page= が
+ *    先頭ページへ戻される場合でも既知 ID しか出ないため無限ループに
+ *    ならない)。
  *    購入日はストアのどこにも表示されないため空欄で取り込む
  *    (購入日は購入明細コレクターが別途埋める)。
  * 2. 作品ページ (/item/{数値ID}) の詳細収集。
@@ -311,14 +315,26 @@
       job.rows = rows;
       const fresh = K.newIdsAmong(knownIds, pageIds);
       if (fresh.length === 0) {
-        // 新規の作品が1つも増えないページ = 終端 (総件数表示が無いため、
-        // これが全件の根拠。空ページでも、先頭へ戻された場合でも成立する)
+        // 新規の作品が1つも増えないページ = 終端 (ページネーションから
+        // 最終ページが分からない場合の保険。空ページでも、先頭へ
+        // 戻された場合でも成立する)
         return finishCatalog(job);
       }
       C.updateOverlay(
         "購入一覧 " + (currentPage + 1) + "ページ目: " + pageIds.length +
         "件 (累計 " + Object.keys(rows).length + "件)"
       );
+      // ページネーションのリンクから最終ページが分かる場合は、範囲外の
+      // 次ページへ遷移して描画待ちで固まらずに、ここで終端する
+      // (リンクが無い場合は従来どおり、新規 ID が増えないページで判定)
+      const pageHrefs = [];
+      for (const a of document.querySelectorAll("a[href]")) {
+        pageHrefs.push(a.getAttribute("href"));
+      }
+      const lastPage = K.maxListPage(pageHrefs);
+      if (lastPage !== null && currentPage >= lastPage) {
+        return finishCatalog(job);
+      }
       job.page = currentPage + 1;
       await saveJob(job);
       if (job.page > 200) return finishCatalog(job); // 安全上限

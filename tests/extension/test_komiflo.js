@@ -4,8 +4,9 @@
  *
  * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、一覧の
  *   ビューアリンクからの ID 抽出・タイトル選択・新規 ID による終端判定、
- *   購入明細のタイトル→日付の突き合わせ: 完全一致・重複時は最も古い
- *   日付・一致しない明細/作品の扱い)
+ *   ページネーションからの最終ページ判定、購入明細の日付抽出
+ *   (和文形式・スラッシュ形式) とタイトル→日付の突き合わせ:
+ *   完全一致・重複時は最も古い日付・一致しない明細/作品の扱い)
  * - 実データ (data/komiflo_mycontents.csv、git 管理外) の取り込み:
  *   24件が入り、購入明細の日付マップを適用すると 7件に購入日が付く
  * - Komiflo 作品がバックグラウンド詳細収集キューから除外されること
@@ -116,6 +117,67 @@ test("newIdsAmong: 終端判定 (新規 ID が無ければ終端)", () => {
   // 同一ページ内の重複 ID は1回だけ数える
   assert.deepEqual(K.newIdsAmong([], ["101", "101", "102"]), ["101", "102"]);
   assert.deepEqual(K.newIdsAmong(null, null), []);
+});
+
+test("maxListPage: ページネーションリンクから最終ページを求める", () => {
+  const base = "https://store.komiflo.com/item/list/mycontents?th=thlist&page=";
+  // 2ページ分 (page=0, 1) のリンクがあれば最終ページは 1
+  assert.equal(K.maxListPage([base + "0", base + "1"]), 1);
+  assert.equal(K.maxListPage([base + "1"]), 1);
+  // 相対 URL でも読め、最大値を取る
+  assert.equal(
+    K.maxListPage(["/item/list/mycontents?th=thlist&page=3", base + "1"]),
+    3
+  );
+  // 最終ページ側では自分より大きいリンクが無くても、その番号が返る
+  assert.equal(K.maxListPage([base + "0"]), 0);
+  // ページネーションが無ければ null (呼び出し側は従来の終端判定に委ねる)
+  assert.equal(K.maxListPage([]), null);
+  assert.equal(K.maxListPage(null), null);
+  // 一覧以外へのリンク・page の無いリンク・他ホストは数えない
+  assert.equal(
+    K.maxListPage([
+      "https://store.komiflo.com/item/1995",
+      "https://store.komiflo.com/item/list/mycontents?th=thlist",
+    ]),
+    null
+  );
+  assert.equal(
+    K.maxListPage(["https://example.com/item/list/mycontents?page=9"]),
+    null
+  );
+});
+
+test("extractReceiptDate: 和文形式を主、スラッシュ形式を予備として正規化", () => {
+  // 明細モーダルの実表記 (年月日の前後に空白)
+  assert.equal(K.extractReceiptDate("2026 年 12 月 6 日"), "2026-12-06");
+  assert.equal(K.extractReceiptDate("2023年7月21日"), "2023-07-21");
+  // スラッシュ形式 (予備)
+  assert.equal(K.extractReceiptDate("2026/12/6"), "2026-12-06");
+  assert.equal(K.extractReceiptDate("2023/07/21"), "2023-07-21");
+  // 文中に埋め込まれていても取り出す
+  assert.equal(
+    K.extractReceiptDate("領収書\n2026 年 12 月 6 日\n小計 ¥1,000"),
+    "2026-12-06"
+  );
+  // 一覧の「12 / 6」(年なし) は年が分からないため日付として扱わない
+  assert.equal(K.extractReceiptDate("12 / 6"), "");
+  assert.equal(K.extractReceiptDate("購入日"), "");
+  assert.equal(K.extractReceiptDate(""), "");
+  assert.equal(K.extractReceiptDate(null), "");
+});
+
+test("containsReceiptDate / containsDateish: 日付行と注文行の判定", () => {
+  assert.equal(K.containsReceiptDate("2026 年 12 月 6 日"), true);
+  assert.equal(K.containsReceiptDate("2023/07/21"), true);
+  assert.equal(K.containsReceiptDate("作品タイトル"), false);
+  // 年なしの月 / 日は完全な日付ではない
+  assert.equal(K.containsReceiptDate("12 / 6"), false);
+  // 注文行の判定では年なしの月 / 日も日付らしいものとして扱う
+  assert.equal(K.containsDateish("12 / 6"), true);
+  assert.equal(K.containsDateish("2026 年 12 月 6 日"), true);
+  assert.equal(K.containsDateish("作品タイトル"), false);
+  assert.equal(K.containsDateish(""), false);
 });
 
 test("buildReceiptDateMap: 同タイトルは最も古い日付、無効な行は無視", () => {
