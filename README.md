@@ -24,6 +24,14 @@ GitHub リポジトリ: `wtnbgo/fanza-dlsite-library`（このリポジトリ自
 汎用設計です (蔵書データは `data/` 等に置き、Git 管理外)。データ形式は
 共通で、相互に import / export できます。
 
+運用形態も2つあります。**Space 単体モード**では、Space 版の再取得依頼
+(`refreshlibrary`) と拡張メタ収集依頼 (`requestenrichment`) を、所有者の
+Muse エージェントがログイン済みブラウザで履行し、結果を Space へ
+投入します。**拡張主導モード**では、拡張内蔵版で収集し、export した
+データを Space 版へ import して供給します。拡張主導モードで運用する
+場合は、所有者の指示で Space 側の収集経路 (依頼の履行と定期再取得) を
+止めて構いません。
+
 - `INSTALL.md` — 導入手順 (Space 版 / 拡張内蔵版)
 - `APP_SPEC.md` — アプリの構築仕様書（データモデル、機能、公開アクション、振る舞いルール、実装ノート）
 - `PLAN.md` — 計画とデータモデル

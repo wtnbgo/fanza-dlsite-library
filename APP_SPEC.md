@@ -137,6 +137,9 @@ Space のアクションとして以下を公開する（名前は小文字化�
 | `listsyncruns` | 取得・投入の実行履歴を返す |
 | `listTaxonomy` | タグ一覧・作者一覧（件数つき）を返す |
 
+なお `refreshlibrary` と `requestenrichment` は、Space 版の単体収集
+経路 (エージェントが依頼を履行する方式) として引き続きサポートする。
+
 `importworks` の行データは共通スキーマ
 （`source, work_id, title, creator, category, purchase_date, cover_url, detail_url`）に、
 任意で `series`, `release_date`, `meta_tags`, `extra`, `publisher`, `label`
