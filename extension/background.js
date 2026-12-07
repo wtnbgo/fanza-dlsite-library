@@ -368,17 +368,44 @@ async function findOrCreateTab(spec) {
   return chrome.tabs.create({ url: spec.startUrl, active: true });
 }
 
-// コンテンツスクリプトの注入が終わっていない間は少し待って送り直す
-async function sendStart(tabId, source, label) {
+// コンテンツスクリプトの注入が終わっていない間は少し待って送り直す。
+// 成功したら null、失敗したら最後のエラーを返す。
+async function trySendStart(tabId, source) {
   let lastError = null;
   for (let i = 0; i < START_RETRY_COUNT; i++) {
     try {
       await chrome.tabs.sendMessage(tabId, { type: "LC_START", source });
-      return;
+      return null;
     } catch (e) {
       lastError = e;
       await sleepMs(1000);
     }
+  }
+  return lastError;
+}
+
+// 「受信側が存在しない」系の接続エラーかどうか
+function isConnectionError(e) {
+  const m = String((e && e.message) || e || "");
+  return /Receiving end does not exist|Could not establish connection/i.test(m);
+}
+
+async function sendStart(tabId, source, label) {
+  let lastError = await trySendStart(tabId, source);
+  if (!lastError) return;
+  if (isConnectionError(lastError)) {
+    // 拡張機能を読み込む前から開かれていたタブにはコンテンツスクリプトが
+    // 注入されておらず、受信側が存在しない。その場合はタブを一度だけ
+    // リロードして注入し直し、読み込み完了を待ってから送り直す。
+    try {
+      await chrome.tabs.reload(tabId);
+      await waitForTabComplete(tabId);
+      await sleepMs(TAB_SETTLE_MS);
+      lastError = await trySendStart(tabId, source);
+    } catch (e) {
+      /* リロードに失敗した場合は元の接続エラーをそのまま報告する */
+    }
+    if (!lastError) return;
   }
   throw namedError(
     "StepError",
