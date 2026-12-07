@@ -46,6 +46,30 @@
     return out;
   }
 
+  // 一覧は SPA 描画で、ランナーが開始した時点ではまだ注文行が出ていない
+  // ことがある。「詳細」ボタンが出るまでポーリングして待つ (目録系
+  // コレクターの描画待ちと同じ方針)。待った時間は diag.waitedMs に
+  // 加算する (失敗時の診断メッセージ用)。
+  async function waitForTriggers(timeoutMs, diag) {
+    for (let waited = 0; waited < timeoutMs; waited += 400) {
+      C.checkCancelled();
+      if (detailTriggers().length > 0) return true;
+      await C.sleep(400);
+      diag.waitedMs += 400;
+    }
+    return detailTriggers().length > 0;
+  }
+
+  // 「ストア」タブらしいクリック可能要素 (テキストがちょうど「ストア」)。
+  // 一覧には「読み放題」「ストア」のタブがあり、ストアの注文は
+  // 「ストア」側にしか出ないため、フォールバックで切り替える。
+  function storeTabElement() {
+    for (const el of document.querySelectorAll('a, button, [role="button"], [role="tab"], li')) {
+      if (isVisible(el) && cleanText(el) === "ストア") return el;
+    }
+    return null;
+  }
+
   // トリガーを含む注文行 (日付らしいテキストを含む階層) を探す。
   // 一覧の日付は「12 / 6」(月 / 日のみ) のため、判定には年なし表記も
   // 含む日付らしさのパターンを使う (日付の取り出し自体はモーダル側)。
@@ -135,6 +159,24 @@
     const pairs = [];
     let orders = 0;
     let skipped = 0;
+    let modalMissing = 0;
+    let emptyOrders = 0;
+
+    // 開始直後は SPA の描画前で「詳細」ボタンが0件のことがあるため、
+    // まず描画を待つ。それでも出なければ「読み放題」タブ側にいる
+    // 可能性があるので、「ストア」タブへ切り替えてから再度待つ。
+    const diag = { waitedMs: 0, storeTabClicked: false };
+    C.reportProgress(SOURCE, "購入明細の表示を待っています…", 0);
+    let hasTriggers = await waitForTriggers(20000, diag);
+    if (!hasTriggers) {
+      const tab = storeTabElement();
+      if (tab) {
+        diag.storeTabClicked = true;
+        tab.click();
+        await C.pace(900);
+        hasTriggers = await waitForTriggers(20000, diag);
+      }
+    }
 
     for (let i = 0; i < MAX_ORDERS; i++) {
       C.checkCancelled();
@@ -147,6 +189,7 @@
       const modal = await waitForModal();
       if (!modal) {
         skipped += 1;
+        modalMissing += 1;
         continue;
       }
       const date = dateIn(modal.textContent) || rowDate;
@@ -156,6 +199,7 @@
         orders += 1;
       } else {
         skipped += 1;
+        emptyOrders += 1;
       }
       C.reportProgress(
         SOURCE,
@@ -167,8 +211,20 @@
     }
 
     if (orders === 0) {
+      // 失敗理由が次回の報告だけで分かるよう、観測した事実を入れる
+      if (!hasTriggers) {
+        throw new C.StopError(
+          "購入明細の表示を約" + Math.round(diag.waitedMs / 1000) +
+          "秒待ちましたが、「詳細」ボタンが1つも見つかりませんでした" +
+          (diag.storeTabClicked ? " (「ストア」タブもクリックしました)" : "") +
+          "。購入明細の一覧が表示されているか確認してください。"
+        );
+      }
       throw new C.StopError(
-        "注文の詳細を1件も読めませんでした。購入明細の一覧が表示されているか確認してください。"
+        "注文の詳細を1件も読めませんでした (試行 " + skipped + "件: " +
+        "モーダルが開かなかった " + modalMissing + "件、" +
+        "日付またはタイトルが空だった " + emptyOrders + "件)。" +
+        "購入明細の一覧が表示されているか確認してください。"
       );
     }
     const resp = await C.applyReceiptDates(pairs);
