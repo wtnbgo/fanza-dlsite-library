@@ -134,6 +134,69 @@ test("詳細収集で埋めたブックス購入日は目録の再 import で消
   assert.equal(work.purchase_date, "2026-01-15");
 });
 
+test("再 import: 空欄の目録項目で既存値 (著者・表紙など) は消えない", async () => {
+  const store = newStore();
+  const cover =
+    "https://ebook-assets.dmm.co.jp/digital/e-book/b000test00002/b000test00002ps.webp";
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b000test00002",
+      title: "テスト作品2",
+      creator: "作者A",
+      category: "コミック",
+      purchase_date: "",
+      cover_url: cover,
+      detail_url: "https://book.dmm.co.jp/product/2/b000test00002/",
+    },
+  ]);
+  const key = model.workKey("fanza_books", "b000test00002");
+  let work = await store.getWork(key);
+  assert.equal(work.creator, "作者A");
+  assert.equal(work.cover_url, cover);
+
+  // コレクターが著者・表紙などを空欄で返す再取り込みでも既存値は残る
+  // (ブックスは著者が空欄で収集されるため、これが無いと全件消える)
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b000test00002",
+      title: "",
+      creator: "",
+      category: "",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "",
+    },
+  ]);
+  work = await store.getWork(key);
+  assert.equal(work.title, "テスト作品2");
+  assert.equal(work.creator, "作者A");
+  assert.equal(work.category, "コミック");
+  assert.equal(work.cover_url, cover);
+  assert.equal(
+    work.detail_url,
+    "https://book.dmm.co.jp/product/2/b000test00002/"
+  );
+
+  // 空でない値が来れば上書きされる
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b000test00002",
+      title: "テスト作品2",
+      creator: "作者B",
+      category: "コミック",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "https://book.dmm.co.jp/product/2/b000test00002/",
+    },
+  ]);
+  work = await store.getWork(key);
+  assert.equal(work.creator, "作者B");
+  assert.equal(work.cover_url, cover);
+});
+
 test("added_at: 初回 import で付き、再 import で上書きされない", async () => {
   const store = newStore();
   await store.importRows([

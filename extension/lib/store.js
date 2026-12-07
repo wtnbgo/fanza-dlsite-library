@@ -46,6 +46,11 @@
     return Array.from(new Set(list || []));
   }
 
+  // 再取り込みで既存値を空欄で消さないための判定 (空白のみも空とみなす)
+  function nonEmptyString(v) {
+    return typeof v === "string" && v.trim() !== "";
+  }
+
   function tagListFrom(value) {
     if (Array.isArray(value)) {
       return dedupe(value.map((v) => String(v).trim()).filter((v) => v));
@@ -182,15 +187,19 @@
         } else {
           const rec = { ...existing };
           // 目録項目だけ更新する。既読状態・メモ・user_tags・本棚所属・
-          // added_at・first_seen_at は保持する
-          rec.title = row.title;
-          rec.creator = row.creator;
-          rec.category = row.category;
+          // added_at・first_seen_at は保持する。
+          // 文字列の目録項目は、コレクター側で空欄になった再取り込みで
+          // 既存値を消さないよう、空でない値が来た時だけ上書きする
+          // (ブックスは著者が空欄で収集されるため、無条件上書きだと
+          // 蓄積済みの著者が全件消えてしまう)
+          if (nonEmptyString(row.title)) rec.title = row.title;
+          if (nonEmptyString(row.creator)) rec.creator = row.creator;
+          if (nonEmptyString(row.category)) rec.category = row.category;
           // 購入日は、詳細収集で埋まった既存値を目録の再取り込み (空欄) で
           // 消さないよう、値がある時だけ上書きする (ブックス対策)
           if (row.purchase_date != null) rec.purchase_date = row.purchase_date;
-          rec.cover_url = row.cover_url;
-          rec.detail_url = row.detail_url;
+          if (nonEmptyString(row.cover_url)) rec.cover_url = row.cover_url;
+          if (nonEmptyString(row.detail_url)) rec.detail_url = row.detail_url;
           if (row.series != null) rec.series = row.series;
           if (row.release_date != null) rec.release_date = row.release_date;
           if (row.page_count != null) rec.page_count = row.page_count;
