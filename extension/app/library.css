@@ -115,8 +115,10 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
   background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
   padding: 10px 12px; margin-bottom: 12px;
 }
+.dupe-head { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 .dupe-item { display: flex; gap: 10px; align-items: center; padding: 4px 0; cursor: pointer; }
 .dupe-item img { width: 30px; height: 40px; object-fit: cover; border-radius: 3px; background: #f3f4f6; }
+.dupe-item .merge-btn { margin-left: auto; flex: none; }
 .linklike { color: #2563eb; text-decoration: underline; cursor: pointer; }
 
 /* 詳細モーダル */

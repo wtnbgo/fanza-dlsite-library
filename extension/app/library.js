@@ -675,32 +675,102 @@ async function renderAuthors() {
   root.appendChild(list);
 }
 
+/*
+ * 重複グループの統合先を選ぶ: 詳細収集済みのものを優先し、次に購入日が
+ * あるもの、最後に取り込み順 (seq) が早いもの。
+ */
+function pickDupeKeeper(group) {
+  const rank = (w) => [
+    w.enriched_at ? 0 : 1,
+    w.purchase_date ? 0 : 1,
+    w.seq || 0,
+  ];
+  return group
+    .slice()
+    .sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      for (let i = 0; i < ra.length; i++) {
+        if (ra[i] !== rb[i]) return ra[i] - rb[i];
+      }
+      return 0;
+    })[0];
+}
+
 async function renderDupes() {
   const groups = await store.findDuplicates();
   const root = $("dupes-root");
   root.innerHTML = "";
   root.appendChild(
     el("p", { class: "note" },
-      "タイトル + 著者・サークルの正規化キーで、複数ソースに所蔵している可能性のある作品を表示します。レコード自体はソース別に保持されます。")
+      "タイトル + 著者・サークルの正規化キーで重複所蔵の候補を表示します。同一ソース内の重複は1件に統合できます。別ソースの重複は、それぞれの購入記録として別々に保持します。")
   );
   if (!groups.length) {
     root.appendChild(el("p", null, "重複候補はありません。"));
     return;
   }
   for (const group of groups) {
+    const sameSource = group.every((w) => w.source === group[0].source);
     const box = el("div", { class: "dupe-group" });
+    if (sameSource) {
+      box.appendChild(
+        el("div", { class: "dupe-head" },
+          el("span", { class: "badge" }, "同一ソース"),
+          el("span", { class: "note" },
+            "同じソース内の重複です。「統合する」で統合先に寄せて残りを削除します (既読状態・タグ・メモ・本棚所属は引き継がれます)。")
+        )
+      );
+    } else {
+      box.appendChild(
+        el("div", { class: "dupe-head" },
+          el("span", { class: "note" }, "別ソース（別々に保持）")
+        )
+      );
+    }
+    const keeper = sameSource ? pickDupeKeeper(group) : null;
     for (const w of group) {
+      const isKeeper = keeper && w.key === keeper.key;
+      const itemChildren = [
+        coverImg(w),
+        el(
+          "div",
+          null,
+          el("div", { class: "ttl" }, w.title || "(タイトルなし)"),
+          el("div", { class: "meta" }, metaLine(w)),
+          el("div", { class: "meta" },
+            sourceLabel(w.source) + " / " + w.work_id +
+            (isKeeper ? " （統合先）" : ""))
+        ),
+      ];
+      if (sameSource && !isKeeper) {
+        const drop = w;
+        const keep = keeper;
+        itemChildren.push(
+          el("button", {
+            class: "btn sub merge-btn",
+            onclick: async (ev) => {
+              ev.stopPropagation();
+              if (!confirm(
+                "同一ソースの重複を統合します。\n" +
+                "「" + drop.work_id + "」を「" + keep.work_id + "」に統合し、" +
+                "「" + drop.work_id + "」のレコードを削除します。よろしいですか？"
+              )) return;
+              try {
+                await store.mergeWorks(keep.key, drop.key);
+                flash("統合しました: " + drop.work_id + " → " + keep.work_id);
+              } catch (e) {
+                flash("統合できませんでした: " + ((e && e.message) || e), true);
+              }
+              renderDupes();
+            },
+          }, "統合する")
+        );
+      }
       box.appendChild(
         el(
           "div",
           { class: "dupe-item", onclick: () => openDetail(w.key) },
-          coverImg(w),
-          el(
-            "div",
-            null,
-            el("div", { class: "ttl" }, w.title || "(タイトルなし)"),
-            el("div", { class: "meta" }, metaLine(w))
-          )
+          itemChildren
         )
       );
     }
@@ -712,6 +782,7 @@ async function renderDupes() {
 
 const RUN_KIND_LABELS = {
   import: "取り込み完了",
+  merge: "重複統合",
   refresh_request: "再取得依頼",
   enrichment_request: "拡張メタ収集依頼",
   enrichment: "拡張メタ適用",

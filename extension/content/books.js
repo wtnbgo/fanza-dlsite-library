@@ -21,7 +21,10 @@
       const href = a.getAttribute("href") || "";
       const m = href.match(PRODUCT_RE);
       if (!m) continue;
-      const workId = m[1];
+      // コードの大文字小文字ゆれで Map キーが分かれて二重行にならないよう、
+      // 抽出時点で小文字に統一する (lib/model.js の normaliseWorkId と同じ規則。
+      // ストア側でも同じ正規化がかかる二重防御)
+      const workId = m[1].toLowerCase();
       if (rows.has(workId)) continue;
 
       // 商品リンクを含むアイテムコンテナ (画像を含む階層まで遡る)

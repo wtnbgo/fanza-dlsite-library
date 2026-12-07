@@ -47,6 +47,38 @@ function workKey(source, workId) {
 return source + "\u0000" + workId;
 }
 
+/*
+* work_id の表記ゆれを正規形に直す。コレクターによっては大文字小文字や
+* 接頭辞の形が違うだけの別表記が混ざり、(source, work_id) キーが分かれて
+* 同一作品が二重レコードになるため、取り込み時に統一する。
+* 直すのは空白・大文字小文字・接頭辞の形だけで、数字部分には触れない。
+*/
+function normaliseWorkId(source, workId) {
+const id = String(workId == null? "": workId).trim();
+if (!id) return id;
+switch (source) {
+case "dlsite": {
+// RJ / VJ 等の2文字接頭辞 + 数字は接頭辞を大文字に統一する
+const m = /^([A-Za-z]{2})(\d+)$/.exec(id);
+return m? m[1].toUpperCase() + m[2]: id;
+}
+case "fanza_doujin": {
+const m = /^d_(\d+)$/i.exec(id);
+return m? "d_" + m[1]: id;
+}
+case "fanza_books":
+// 商品コードは小文字に統一する
+return id.toLowerCase();
+case "komiflo": {
+// 作品 ID は数字のみ (URL 等から拾った装飾が付いていても数字だけ残す)
+const digits = id.replace(/\D/g, "");
+return digits || id;
+}
+default:
+return id;
+}
+}
+
 function nowIso() {
 const d = new Date();
 const p = (n) => String(n).padStart(2, "0");
@@ -125,7 +157,7 @@ const key = ALIASES[String(k).trim()] || String(k).trim();
 row[key] = v;
 }
 const source = String(row.source || "").trim();
-const workId = String(row.work_id || "").trim();
+const workId = normaliseWorkId(source, row.work_id);
 if (!source ||!workId) return null;
 const out = {
 source,
@@ -389,6 +421,7 @@ READ_STATUSES,
 CANONICAL_COLUMNS,
 ALIASES,
 workKey,
+normaliseWorkId,
 nowIso,
 sanitiseUrl,
 splitTags,

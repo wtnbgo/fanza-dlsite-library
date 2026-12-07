@@ -14,7 +14,7 @@
   const SOURCE = "dlsite";
   const JOB_KEY = "lc_dlsite_job";
   const CATEGORIES = ["book", "music", "video", "game"];
-  const WORK_RE = /\/work\/((?:RJ|VJ)[A-Za-z0-9]+)/;
+  const WORK_RE = /\/work\/((?:RJ|VJ)[A-Za-z0-9]+)/i;
 
   function loadJob() {
     try {
@@ -84,7 +84,9 @@
       const href = a.getAttribute("href") || "";
       const m = href.match(WORK_RE);
       if (!m) continue;
-      const workId = m[1];
+      // 接頭辞 (RJ/VJ) の大文字小文字ゆれで行キーが分かれないよう大文字に
+      // 統一する (lib/model.js の normaliseWorkId と同じ規則)
+      const workId = m[1].replace(/^[a-z]{2}/i, (p) => p.toUpperCase());
       if (rows[workId]) continue;
 
       let container = a;

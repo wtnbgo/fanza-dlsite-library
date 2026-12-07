@@ -91,7 +91,7 @@
     }
 
     async function getWorkBySourceId(source, workId) {
-      return getWork(model.workKey(source, workId));
+      return getWork(model.workKey(source, model.normaliseWorkId(source, workId)));
     }
 
     /* ---- 同期履歴 ---- */
@@ -208,7 +208,8 @@
         const keys = [];
         for (const pair of shelf.work_keys || []) {
           if (!Array.isArray(pair) || pair.length < 2) continue;
-          const key = model.workKey(String(pair[0]), String(pair[1]));
+          const src = String(pair[0]);
+          const key = model.workKey(src, model.normaliseWorkId(src, pair[1]));
           if (await backend.get("works", key)) keys.push(key);
         }
         if (keys.length) await addWorksToShelf(shelfId, keys);
@@ -488,6 +489,110 @@
       return getWork(key);
     }
 
+    /*
+     * 同一ソース内の重複レコードを統合する。dropKey の作品を keepKey の
+     * 作品へ寄せ、dropKey のレコードとその本棚所属を削除する。
+     * 別ソース同士は統合しない (重複候補として別々に保持する方針)。
+     *
+     * マージ規則:
+     *   目録項目 (タイトル・著者・購入日・表紙・シリーズ・発売日・
+     *   ページ数 等) は keep の非空値を優先し、空なら drop で補う
+     *   (詳細収集で埋まった項目が統合で消えないようにする)
+     *   meta_tags / user_tags は和集合、extra はキー単位で keep 優先の合成
+     *   既読状態は進んでいる方 (読了 > 読書中 > 未読)
+     *   本棚所属は和集合 (drop の所属を keep へ移す)
+     *   added_at / first_seen_at は古い方、last_seen_at は新しい方
+     */
+    async function mergeWorks(keepKey, dropKey) {
+      if (keepKey === dropKey) {
+        throw new Error("同じ作品同士は統合できません");
+      }
+      const keep = await backend.get("works", keepKey);
+      const drop = await backend.get("works", dropKey);
+      if (!keep || !drop) {
+        throw new Error("統合対象の作品が見つかりません");
+      }
+      if (keep.source !== drop.source) {
+        throw new Error("別ソースの作品は統合できません");
+      }
+      const pick = (a, b) => {
+        if (a != null && a !== "") return a;
+        if (b != null && b !== "") return b;
+        return a;
+      };
+      const statusRank = (s) => {
+        const i = model.READ_STATUSES.indexOf(s);
+        return i < 0 ? 0 : i;
+      };
+      const earlier = (a, b) => {
+        if (!a) return b || null;
+        if (!b) return a;
+        return a < b ? a : b;
+      };
+      const later = (a, b) => {
+        if (!a) return b || null;
+        if (!b) return a;
+        return a > b ? a : b;
+      };
+      const rec = { ...keep };
+      for (const field of [
+        "title",
+        "creator",
+        "category",
+        "purchase_date",
+        "cover_url",
+        "detail_url",
+        "series",
+        "release_date",
+        "page_count",
+      ]) {
+        rec[field] = pick(keep[field], drop[field]);
+      }
+      rec.meta_tags = dedupe([
+        ...(keep.meta_tags || []),
+        ...(drop.meta_tags || []),
+      ]);
+      rec.user_tags = dedupe([
+        ...(keep.user_tags || []),
+        ...(drop.user_tags || []),
+      ]);
+      rec.extra = { ...(drop.extra || {}), ...(keep.extra || {}) };
+      rec.enriched_at = keep.enriched_at || drop.enriched_at || null;
+      rec.read_status =
+        statusRank(drop.read_status) > statusRank(keep.read_status)
+          ? drop.read_status
+          : keep.read_status;
+      rec.note = keep.note ? keep.note : drop.note || "";
+      rec.added_at = earlier(keep.added_at, drop.added_at);
+      rec.first_seen_at = earlier(keep.first_seen_at, drop.first_seen_at);
+      rec.last_seen_at = later(keep.last_seen_at, drop.last_seen_at);
+      await backend.put("works", rec);
+
+      // 本棚所属を drop から keep へ移す (既に所属する本棚では重複させない)
+      const rows = await backend.getAll("shelf_works");
+      for (const r of rows) {
+        if (r.work_key !== dropKey) continue;
+        await backend.delete("shelf_works", [r.shelf_id, dropKey]);
+        const dup = await backend.get("shelf_works", [r.shelf_id, keepKey]);
+        if (!dup) {
+          await backend.put("shelf_works", {
+            shelf_id: r.shelf_id,
+            work_key: keepKey,
+            position: r.position || 0,
+          });
+        }
+      }
+      await backend.delete("enrich_attempts", dropKey);
+      await backend.delete("works", dropKey);
+      await recordSyncRun("merge", {
+        source: keep.source,
+        note: "重複統合: " + drop.work_id + " → " + keep.work_id,
+        added: 0,
+        updated: 1,
+      });
+      return getWork(keepKey);
+    }
+
     /* ---- 拡張メタの適用 (収集結果の一括反映) ---- */
 
     async function applyEnrichment(entries, note = "") {
@@ -499,7 +604,10 @@
           missing += 1;
           continue;
         }
-        const key = model.workKey(String(entry.source), String(entry.work_id));
+        const key = model.workKey(
+          String(entry.source),
+          model.normaliseWorkId(String(entry.source), entry.work_id)
+        );
         const work = await backend.get("works", key);
         if (!work) {
           missing += 1;
@@ -678,6 +786,7 @@
       setUserTags,
       setMetaTags,
       updateWork,
+      mergeWorks,
       applyEnrichment,
       applyReceiptDates,
       listKomifloPendingDetails,

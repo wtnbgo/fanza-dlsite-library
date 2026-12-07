@@ -13,7 +13,7 @@
   if (!C) return;
   const SOURCE = "fanza_doujin";
 
-  const PRODUCT_ID_RE = /product_id=(d_\d+)/;
+  const PRODUCT_ID_RE = /product_id=(d_\d+)/i;
   // 形式ラベル (長いものから照合する)
   const FORMAT_LABELS = [
     "コミック・一部AI",
@@ -82,7 +82,9 @@
       const href = a.getAttribute("href") || "";
       const m = href.match(PRODUCT_ID_RE);
       if (!m) continue;
-      const workId = m[1];
+      // 接頭辞の大文字小文字ゆれ (D_… 等) で Map キーが分かれないよう小文字に
+      // 統一する (lib/model.js の normaliseWorkId と同じ規則。数字部は不変)
+      const workId = m[1].toLowerCase();
       if (rows.has(workId)) continue;
 
       // アイテムコンテナ (画像か形式ラベルを含む階層まで遡る)

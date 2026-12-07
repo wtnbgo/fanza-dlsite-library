@@ -254,6 +254,193 @@ test("重複検出: 同一タイトル+作者がグループになる", async (t
   for (const g of groups) assert.ok(g.length >= 2);
 });
 
+test("work_id 正規化: ソースごとの正規形 (モデル規則)", () => {
+  assert.equal(model.normaliseWorkId("dlsite", "rj123456"), "RJ123456");
+  assert.equal(model.normaliseWorkId("dlsite", " vj009999 "), "VJ009999");
+  assert.equal(model.normaliseWorkId("dlsite", "RJ123456"), "RJ123456");
+  assert.equal(model.normaliseWorkId("fanza_doujin", "D_123456"), "d_123456");
+  assert.equal(model.normaliseWorkId("fanza_doujin", "d_123456"), "d_123456");
+  assert.equal(model.normaliseWorkId("fanza_books", "B915AWNMG03127"), "b915awnmg03127");
+  assert.equal(model.normaliseWorkId("komiflo", " 1995 "), "1995");
+  assert.equal(model.normaliseWorkId("komiflo", "item/1995"), "1995");
+  // 数字部分には触れない
+  assert.equal(model.normaliseWorkId("dlsite", "rj001230"), "RJ001230");
+});
+
+test("work_id 正規化: ブックスの大文字コードは小文字レコードへ upsert される", async () => {
+  const store = newStore();
+  const row = (workId) => ({
+    source: "fanza_books",
+    work_id: workId,
+    title: "常識改変による性交の実践",
+    creator: "角煮煮",
+    category: "",
+    purchase_date: "",
+    cover_url: "",
+    detail_url: "https://book.dmm.co.jp/product/1234567/b915awnmg03127/",
+  });
+  const r1 = await store.importRows([row("b915awnmg03127")]);
+  assert.deepEqual(r1, { added: 1, updated: 0, skipped: 0 });
+  // コレクターが大文字コードで再送してきても二重レコードにならない
+  const r2 = await store.importRows([row("B915AWNMG03127")]);
+  assert.deepEqual(r2, { added: 0, updated: 1, skipped: 0 });
+  const st = await store.stats();
+  assert.equal(st.total, 1);
+  const work = await store.getWorkBySourceId("fanza_books", "B915AWNMG03127");
+  assert.equal(work.work_id, "b915awnmg03127");
+});
+
+test("work_id 正規化: DLsite・同人・Komiflo の表記ゆれも同一レコードに寄る", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "rj123456", title: "A", creator: "", category: "book" },
+    { source: "fanza_doujin", work_id: "D_123456", title: "B", creator: "", category: "コミック" },
+    { source: "komiflo", work_id: " 1995 ", title: "C", creator: "", category: "book" },
+  ]);
+  let st = await store.stats();
+  assert.equal(st.total, 3);
+  const r = await store.importRows([
+    { source: "dlsite", work_id: "RJ123456", title: "A", creator: "", category: "book" },
+    { source: "fanza_doujin", work_id: "d_123456", title: "B", creator: "", category: "コミック" },
+    { source: "komiflo", work_id: "1995", title: "C", creator: "", category: "book" },
+  ]);
+  assert.deepEqual(r, { added: 0, updated: 3, skipped: 0 });
+  st = await store.stats();
+  assert.equal(st.total, 3);
+  assert.equal((await store.getWorkBySourceId("dlsite", "rj123456")).work_id, "RJ123456");
+  assert.equal((await store.getWorkBySourceId("fanza_doujin", "D_123456")).work_id, "d_123456");
+  assert.equal((await store.getWorkBySourceId("komiflo", "1995")).work_id, "1995");
+});
+
+test("work_id 正規化: 詳細収集の表記ゆれも正規レコードに当たる", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ222222", title: "A", creator: "", category: "book" },
+  ]);
+  const r = await store.applyEnrichment([
+    { source: "dlsite", work_id: "rj222222", release_date: "2025-01-01" },
+  ]);
+  assert.deepEqual(r, { applied: 1, missing: 0 });
+  const work = await store.getWorkBySourceId("dlsite", "RJ222222");
+  assert.equal(work.release_date, "2025-01-01");
+  assert.ok(work.enriched_at);
+});
+
+test("mergeWorks: 同一ソースの重複を統合する (状態・タグ・本棚の引き継ぎ)", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "dlsite", work_id: "RJ300001", title: "統合先", creator: "作者",
+      category: "book", purchase_date: "", cover_url: "",
+      detail_url: "https://play.dlsite.com/work/RJ300001",
+      added_at: "2026-06-01T00:00:00+0900",
+    },
+    {
+      source: "dlsite", work_id: "RJ300002", title: "統合元", creator: "作者",
+      category: "book", purchase_date: "2025-03-01",
+      cover_url: "https://example.com/cover.jpg",
+      detail_url: "https://play.dlsite.com/work/RJ300002",
+      added_at: "2026-01-01T00:00:00+0900",
+    },
+  ]);
+  const keepKey = model.workKey("dlsite", "RJ300001");
+  const dropKey = model.workKey("dlsite", "RJ300002");
+  // drop 側に詳細収集の結果とユーザー状態を持たせる
+  await store.applyEnrichment([
+    {
+      source: "dlsite", work_id: "RJ300002", series: "シリーズ",
+      release_date: "2025-02-01", meta_tags: ["タグA", "タグB"],
+      extra: { "出版社名": "出版社" },
+    },
+  ]);
+  await store.setUserTags(keepKey, ["タグkeep"]);
+  await store.setUserTags(dropKey, ["タグdrop"]);
+  await store.updateWork(dropKey, { read_status: "読了", note: "dropのメモ" });
+  const s1 = await store.createShelf("棚1", "", [keepKey, dropKey]);
+  const s2 = await store.createShelf("棚2", "", [dropKey]);
+
+  const merged = await store.mergeWorks(keepKey, dropKey);
+
+  // 目録項目: keep の非空値が勝ち、空は drop で補われる
+  assert.equal(merged.title, "統合先");
+  assert.equal(merged.purchase_date, "2025-03-01");
+  assert.equal(merged.cover_url, "https://example.com/cover.jpg");
+  assert.equal(merged.series, "シリーズ");
+  assert.equal(merged.release_date, "2025-02-01");
+  assert.equal(merged.extra["出版社名"], "出版社");
+  assert.ok(merged.enriched_at);
+  // タグは和集合、既読は進んでいる方、メモは keep が空なら drop
+  assert.deepEqual(merged.meta_tags.slice().sort(), ["タグA", "タグB"]);
+  assert.deepEqual(merged.user_tags.slice().sort(), ["タグdrop", "タグkeep"]);
+  assert.equal(merged.read_status, "読了");
+  assert.equal(merged.note, "dropのメモ");
+  // added_at は古い方
+  assert.equal(merged.added_at, "2026-01-01T00:00:00+0900");
+  // 本棚所属は和集合 (棚1 では重複しない)
+  assert.deepEqual(merged.shelf_ids.slice().sort(), [s1, s2].sort());
+  assert.equal((await store.shelfWorks(s1)).length, 1);
+  const s2Members = await store.shelfWorks(s2);
+  assert.equal(s2Members.length, 1);
+  assert.equal(s2Members[0].key, keepKey);
+  // drop は消え、統合が同期履歴に残る
+  assert.equal(await store.getWork(dropKey), null);
+  assert.equal((await store.stats()).total, 1);
+  const runs = await store.listSyncRuns(50);
+  const mergeRun = runs.find((r) => r.kind === "merge");
+  assert.ok(mergeRun);
+  assert.ok(mergeRun.note.includes("RJ300002"));
+  assert.ok(mergeRun.note.includes("RJ300001"));
+});
+
+test("mergeWorks: 両方に値がある目録項目と extra は keep が勝つ", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "fanza_books", work_id: "b0000000001", title: "keep側", creator: "作者",
+      category: "", purchase_date: "2026-01-01",
+      cover_url: "https://example.com/keep.jpg", detail_url: "",
+    },
+    {
+      source: "fanza_books", work_id: "b0000000002", title: "drop側", creator: "作者",
+      category: "", purchase_date: "2025-01-01",
+      cover_url: "https://example.com/drop.jpg", detail_url: "",
+    },
+  ]);
+  const keepKey = model.workKey("fanza_books", "b0000000001");
+  const dropKey = model.workKey("fanza_books", "b0000000002");
+  await store.applyEnrichment([
+    { source: "fanza_books", work_id: "b0000000001", extra: { "レーベル": "keepレーベル" } },
+    {
+      source: "fanza_books", work_id: "b0000000002",
+      extra: { "レーベル": "dropレーベル", "出版社名": "drop社" },
+    },
+  ]);
+  const merged = await store.mergeWorks(keepKey, dropKey);
+  assert.equal(merged.title, "keep側");
+  assert.equal(merged.purchase_date, "2026-01-01");
+  assert.equal(merged.cover_url, "https://example.com/keep.jpg");
+  assert.equal(merged.extra["レーベル"], "keepレーベル");
+  assert.equal(merged.extra["出版社名"], "drop社");
+});
+
+test("mergeWorks: 別ソース・同一キー・存在しない作品は拒否される", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ400001", title: "A", creator: "作者", category: "book" },
+    { source: "fanza_doujin", work_id: "d_400001", title: "A", creator: "作者", category: "コミック" },
+  ]);
+  const k1 = model.workKey("dlsite", "RJ400001");
+  const k2 = model.workKey("fanza_doujin", "d_400001");
+  await assert.rejects(() => store.mergeWorks(k1, k2), /別ソース/);
+  await assert.rejects(() => store.mergeWorks(k1, k1), /同じ作品/);
+  await assert.rejects(
+    () => store.mergeWorks(k1, model.workKey("dlsite", "RJ499999")),
+    /見つかりません/
+  );
+  // 拒否されても両レコードは残る
+  assert.equal((await store.stats()).total, 2);
+});
+
 test("URL 検証: https 以外とセッション系パラメータは除去される", async () => {
   const store = newStore();
   await store.importRows([
