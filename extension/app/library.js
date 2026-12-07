@@ -26,6 +26,9 @@ const state = {
   shelfId: null,
 };
 
+// タグ画面での複数選択 (自分のタグ・公式タグをまたいで保持する)
+const tagSelection = { user: new Set(), meta: new Set() };
+
 /* ---- 小物 ---- */
 
 function $(id) {
@@ -219,6 +222,9 @@ async function buildFilterOptions() {
 }
 
 function readFilterForm() {
+  // 複数選択タグ (user_tags / meta_tags) はフォームには無いので、
+  // 現在の絞り込み状態から引き継ぐ (一覧のタグバーで付け外しする)
+  const prev = state.filters;
   state.filters = {
     q: $("f-q").value.trim(),
     source: $("f-source").value,
@@ -230,6 +236,8 @@ function readFilterForm() {
     read_status: $("f-read_status").value,
     user_tag: $("f-user_tag").value,
     meta_tag: $("f-meta_tag").value,
+    user_tags: Array.isArray(prev.user_tags) ? prev.user_tags.slice() : [],
+    meta_tags: Array.isArray(prev.meta_tags) ? prev.meta_tags.slice() : [],
     enriched: $("f-enriched").value,
     shelf: $("f-shelf").value,
   };
@@ -355,9 +363,66 @@ function updateSelCount() {
   $("sel-count").textContent = "選択中 " + state.selected.size + " 件";
 }
 
+/*
+ * 複数選択タグが有効なとき、一覧の上部に選択中タグのバーを出す。
+ * チップのクリックでそのタグだけを外し、「すべてクリア」で
+ * タグ選択ごと解除する (フォームの「条件をクリア」でも解除される)。
+ */
+function renderActiveTagBar() {
+  const bar = $("active-tags");
+  bar.innerHTML = "";
+  const groups = [
+    ["自分のタグ", state.filters.user_tags, "user_tags"],
+    ["公式タグ", state.filters.meta_tags, "meta_tags"],
+  ];
+  const any = groups.some(([, tags]) => Array.isArray(tags) && tags.length);
+  bar.hidden = !any;
+  if (!any) return;
+  bar.appendChild(el("span", { class: "note" }, "タグで絞り込み中 (すべて含む作品):"));
+  for (const [label, tags, key] of groups) {
+    for (const tag of tags || []) {
+      bar.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "tag-chip",
+            title: label + "「" + tag + "」を外す",
+            onclick: () => {
+              state.filters[key] = state.filters[key].filter((t) => t !== tag);
+              state.page = 1;
+              savePrefs();
+              renderList();
+            },
+          },
+          tag + " ×"
+        )
+      );
+    }
+  }
+  bar.appendChild(
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn sub",
+        onclick: () => {
+          state.filters.user_tags = [];
+          state.filters.meta_tags = [];
+          state.page = 1;
+          savePrefs();
+          renderList();
+        },
+      },
+      "タグ選択をすべてクリア"
+    )
+  );
+}
+
 async function renderList() {
   await buildFilterOptions();
   writeFilterForm();
+  renderActiveTagBar();
   $("sort-key").value = state.sort;
   $("sort-dir").value = state.direction;
   $("view-mode").value = state.view;
@@ -396,6 +461,30 @@ async function renderList() {
 
 function kv(label, value) {
   return el("div", null, el("strong", null, label + ": "), value == null || value === "" ? "—" : String(value));
+}
+
+// 作品詳細のタグ表示: チップをクリックすると、そのタグ1件だけの
+// 複数選択として絞り込んだ一覧へ遷移する
+function tagChipsKv(label, tags, kind) {
+  if (!tags || !tags.length) return kv(label, "");
+  const wrap = el("span", { class: "tag-cloud" });
+  for (const tag of tags) {
+    wrap.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "tag-chip",
+          onclick: () => {
+            closeDetail();
+            gotoListWith(kind === "user" ? { user_tag: tag } : { meta_tag: tag });
+          },
+        },
+        tag
+      )
+    );
+  }
+  return el("div", null, el("strong", null, label + ": "), wrap);
 }
 
 async function openDetail(key) {
@@ -477,8 +566,8 @@ async function openDetail(key) {
         ]
       : []),
     kv("取り込み日", work.added_at || work.first_seen_at),
-    kv("自分のタグ", (work.user_tags || []).join(", ")),
-    kv("公式タグ", (work.meta_tags || []).join(", ")),
+    tagChipsKv("自分のタグ", work.user_tags, "user"),
+    tagChipsKv("公式タグ", work.meta_tags, "meta"),
     kv("所属する本棚", shelfNames.join(", ")),
     kv("メモ", work.note)
   );
@@ -726,10 +815,28 @@ async function renderShelfDetail(root, shelfId) {
 /* ---- タグ / 作者 / 重複 ---- */
 
 function gotoListWith(patch) {
-  state.filters = { ...model.emptyFilters(), ...patch };
+  const p = { ...patch };
+  // 単一タグ指定の入口 (作品詳細のタグ等) は、複数選択タグの
+  // 1件だけの選択として扱う (一覧のタグバーで外せるようにする)
+  if (p.user_tag) {
+    p.user_tags = [p.user_tag];
+    delete p.user_tag;
+  }
+  if (p.meta_tag) {
+    p.meta_tags = [p.meta_tag];
+    delete p.meta_tag;
+  }
+  state.filters = { ...model.emptyFilters(), ...p };
   state.page = 1;
   savePrefs();
   switchTab("list");
+}
+
+function updateTagActionBar() {
+  const n = tagSelection.user.size + tagSelection.meta.size;
+  $("tag-sel-count").textContent = "選択中 " + n + " 件";
+  $("tag-search").disabled = n === 0;
+  $("tag-clear").disabled = n === 0;
 }
 
 async function renderTags() {
@@ -741,23 +848,44 @@ async function renderTags() {
       root.appendChild(el("span", { class: "note" }, "ありません"));
       return;
     }
+    const selected = kind === "user" ? tagSelection.user : tagSelection.meta;
     for (const [tag, count] of items) {
-      root.appendChild(
-        el(
-          "button",
-          {
-            class: "tag-item",
-            onclick: () =>
-              gotoListWith(kind === "user" ? { user_tag: tag } : { meta_tag: tag }),
+      const chip = el(
+        "button",
+        {
+          type: "button",
+          class: "tag-chip" + (selected.has(tag) ? " selected" : ""),
+          onclick: () => {
+            if (selected.has(tag)) selected.delete(tag);
+            else selected.add(tag);
+            chip.classList.toggle("selected", selected.has(tag));
+            updateTagActionBar();
           },
-          tag + " ",
-          el("span", { class: "cnt" }, "(" + count + ")")
-        )
+        },
+        tag + " ",
+        el("span", { class: "cnt" }, "(" + count + ")")
       );
+      root.appendChild(chip);
     }
   };
   fill("user-tags", tax.user_tags, "user");
   fill("meta-tags", tax.meta_tags, "meta");
+  updateTagActionBar();
+}
+
+function initTagActions() {
+  $("tag-search").addEventListener("click", () => {
+    if (!tagSelection.user.size && !tagSelection.meta.size) return;
+    gotoListWith({
+      user_tags: Array.from(tagSelection.user),
+      meta_tags: Array.from(tagSelection.meta),
+    });
+  });
+  $("tag-clear").addEventListener("click", () => {
+    tagSelection.user.clear();
+    tagSelection.meta.clear();
+    renderTags();
+  });
 }
 
 async function renderAuthors() {
@@ -1259,6 +1387,7 @@ function init() {
   });
   initListActions();
   initDataActions();
+  initTagActions();
   switchTab("list");
 }
 

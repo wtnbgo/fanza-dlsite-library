@@ -424,10 +424,15 @@ const FILTER_KEYS = [
 "q", "source", "category", "creator", "publisher", "label", "year",
 "read_status", "user_tag", "meta_tag", "enriched", "shelf",
 ];
+// 複数選択タグ (配列で保持する絞り込みキー)。単一タグの user_tag /
+// meta_tag とは別に、タグ画面で選択したタグをすべて持つ作品だけに
+// 絞る (AND)。空配列はタグで絞らない。
+const FILTER_ARRAY_KEYS = ["user_tags", "meta_tags"];
 
 function emptyFilters() {
 const f = {};
 for (const k of FILTER_KEYS) f[k] = "";
+for (const k of FILTER_ARRAY_KEYS) f[k] = [];
 return f;
 }
 
@@ -458,6 +463,15 @@ if (f.enriched === "no" && w.enriched_at) return false;
 if (f.enriched === "failed" &&!w.enrich_failed) return false;
 if (f.user_tag &&!(w.user_tags || []).includes(f.user_tag)) return false;
 if (f.meta_tag &&!(w.meta_tags || []).includes(f.meta_tag)) return false;
+// 複数選択タグは AND: 選択したタグをすべて持つ作品だけが残る
+if (Array.isArray(f.user_tags) && f.user_tags.length) {
+const have = w.user_tags || [];
+if (!f.user_tags.every((t) => have.includes(t))) return false;
+}
+if (Array.isArray(f.meta_tags) && f.meta_tags.length) {
+const have = w.meta_tags || [];
+if (!f.meta_tags.every((t) => have.includes(t))) return false;
+}
 if (f.shelf &&!(w.shelf_ids || []).map(String).includes(String(f.shelf))) return false;
 return true;
 });
@@ -578,6 +592,7 @@ buildCsv,
 csvEscape,
 SORT_KEYS,
 FILTER_KEYS,
+FILTER_ARRAY_KEYS,
 emptyFilters,
 effectiveDate,
 filterWorks,

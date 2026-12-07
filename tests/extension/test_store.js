@@ -876,6 +876,51 @@ test("出版社・レーベル: 完全一致フィルタ (一覧のドロップ�
   assert.equal(f.label, "");
 });
 
+test("複数選択タグ: 選択したタグをすべて持つ作品だけに絞る (AND)", async () => {
+  const works = [
+    { title: "A", user_tags: ["x", "y"], meta_tags: ["m1", "m2"] },
+    { title: "B", user_tags: ["x"], meta_tags: ["m1", "m2"] },
+    { title: "C", user_tags: ["x", "y"], meta_tags: ["m1"] },
+    { title: "D", user_tags: [], meta_tags: [] },
+    { title: "E" },
+  ];
+  const titles = (patch) =>
+    model
+      .filterWorks(works, { ...model.emptyFilters(), ...patch })
+      .map((w) => w.title);
+  // emptyFilters は配列キーを空配列で持つ
+  const f = model.emptyFilters();
+  assert.deepEqual(f.user_tags, []);
+  assert.deepEqual(f.meta_tags, []);
+  // 空選択 = タグでは絞らない (タグを持たない作品も含む全件)
+  assert.deepEqual(titles({ user_tags: [], meta_tags: [] }), ["A", "B", "C", "D", "E"]);
+  // 自分のタグの AND: x と y の両方を持つ作品だけ (部分一致の B は落ちる)
+  assert.deepEqual(titles({ user_tags: ["x", "y"] }), ["A", "C"]);
+  // 公式タグの AND
+  assert.deepEqual(titles({ meta_tags: ["m1", "m2"] }), ["A", "B"]);
+  // 両グループをまたいだ AND
+  assert.deepEqual(titles({ user_tags: ["x", "y"], meta_tags: ["m1", "m2"] }), ["A"]);
+  // 存在しないタグは0件
+  assert.deepEqual(titles({ user_tags: ["zzz"] }), []);
+  // 従来の単一タグキーも引き続き効く
+  assert.deepEqual(titles({ user_tag: "y" }), ["A", "C"]);
+  assert.deepEqual(titles({ meta_tag: "m2" }), ["A", "B"]);
+
+  // store.listWorks 経由でも同じ判定になる
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_books", work_id: "b1000000001", title: "本A", user_tags: ["x", "y"], meta_tags: ["m1", "m2"] },
+    { source: "fanza_books", work_id: "b1000000002", title: "本B", user_tags: ["x"], meta_tags: ["m1", "m2"] },
+    { source: "fanza_books", work_id: "b1000000003", title: "本C", user_tags: ["x", "y"], meta_tags: ["m1"] },
+  ]);
+  const listed = (patch) =>
+    store.listWorks({ ...model.emptyFilters(), ...patch }, {}).then((r) =>
+      r.works.map((w) => w.title).sort()
+    );
+  assert.deepEqual(await listed({ user_tags: ["x", "y"], meta_tags: ["m1", "m2"] }), ["本A"]);
+  assert.deepEqual(await listed({ user_tags: [] }), ["本A", "本B", "本C"]);
+});
+
 test("export の往復で件数と本棚が一致する", async (t) => {
   const text = loadExport(t);
   if (text === null) return;

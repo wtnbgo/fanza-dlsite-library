@@ -47,6 +47,8 @@
       <button type="button" id="f-clear" class="btn sub">条件をクリア</button>
     </form>
 
+    <div id="active-tags" class="active-tags" hidden></div>
+
     <div class="toolbar">
       <label>並び替え
         <select id="sort-key">
@@ -106,10 +108,18 @@
 
   <!-- タグ -->
   <section id="tab-tags" class="tab-page" hidden>
+    <div class="tag-actions">
+      <span id="tag-sel-count">選択中 0 件</span>
+      <button type="button" id="tag-search" class="btn">選択したタグで検索</button>
+      <button type="button" id="tag-clear" class="btn sub">選択をクリア</button>
+    </div>
+    <p class="note">タグをクリックすると選択 / 解除できます。自分のタグと
+      公式タグをまたいで複数選択でき、「選択したタグで検索」では
+      選択したタグをすべて持つ作品に絞り込みます (AND 検索)。</p>
     <h2>自分のタグ</h2>
-    <div id="user-tags" class="tag-list"></div>
+    <div id="user-tags" class="tag-cloud"></div>
     <h2>公式タグ (拡張メタ)</h2>
-    <div id="meta-tags" class="tag-list"></div>
+    <div id="meta-tags" class="tag-cloud"></div>
   </section>
 
   <!-- 作者 -->

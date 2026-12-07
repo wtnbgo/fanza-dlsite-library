@@ -104,13 +104,29 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
 .pager { display: flex; gap: 12px; align-items: center; margin-top: 16px; }
 
 /* 本棚・タグ・作者・重複 */
-.shelf-list, .tag-list, .author-list { display: flex; flex-direction: column; gap: 6px; }
-.shelf-item, .tag-item, .author-item {
+.shelf-list, .author-list { display: flex; flex-direction: column; gap: 6px; }
+.shelf-item, .author-item {
   background: #fff; border: 1px solid #e5e7eb; border-radius: 8px;
   padding: 9px 12px; cursor: pointer; text-align: left; font-size: 13.5px;
 }
-.shelf-item:hover, .tag-item:hover, .author-item:hover { border-color: #93c5fd; }
-.tag-item .cnt, .author-item .cnt, .shelf-item .cnt { color: #6b7280; font-size: 12px; }
+.shelf-item:hover, .author-item:hover { border-color: #93c5fd; }
+.author-item .cnt, .shelf-item .cnt { color: #6b7280; font-size: 12px; }
+/* タグはチップ状に詰めて並べ、クリックで複数選択する */
+.tag-cloud { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-chip {
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 999px;
+  padding: 4px 11px; cursor: pointer; font-size: 12.5px; line-height: 1.5;
+}
+.tag-chip:hover { border-color: #93c5fd; }
+.tag-chip .cnt { color: #6b7280; font-size: 11.5px; }
+.tag-chip.selected { background: #2563eb; border-color: #2563eb; color: #fff; }
+.tag-chip.selected .cnt { color: #dbeafe; }
+.tag-actions { display: flex; gap: 10px; align-items: center; margin: 4px 0 10px; }
+.tag-actions .btn:disabled { opacity: .45; cursor: default; }
+/* 一覧側で有効なタグ選択を表示するバー */
+.active-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.active-tags[hidden] { display: none; }
+.active-tags .tag-chip { background: #2563eb; border-color: #2563eb; color: #fff; }
 .dupe-group {
   background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
   padding: 10px 12px; margin-bottom: 12px;
