@@ -259,6 +259,44 @@ function badges(work) {
   return out;
 }
 
+/*
+ * 「読む」リンクの遷移先。Komiflo の detail_url (ストアの作品ページ) は
+ * 新規タブで直接開くと空/404 になる (タブ単位のセッション状態が必要)
+ * ため、実際の閲覧先であるビューア (購入一覧の「今すぐ読む」) を指す。
+ * 他ソースは detail_url をそのまま使う。URL が無ければ空文字を返す。
+ */
+function readUrlFor(work) {
+  if (!work) return "";
+  if (work.source === "komiflo" && work.work_id) {
+    return "https://komiflo.com/comics/" + work.work_id + "/1";
+  }
+  return work.detail_url || "";
+}
+
+function readLabelFor(work) {
+  return work && work.source === "komiflo"
+    ? "読む (ビューア)"
+    : "読む (公式サイト)";
+}
+
+// 一覧 (カード/行) 用のコンパクトな「読む」リンク。カード自体のクリック
+// (詳細を開く) と競合しないよう伝播を止める。URL が無ければ null。
+function readLink(work) {
+  const url = readUrlFor(work);
+  if (!url) return null;
+  return el(
+    "a",
+    {
+      class: "btn read read-link",
+      href: url,
+      target: "_blank",
+      rel: "noopener",
+      onclick: (ev) => ev.stopPropagation(),
+    },
+    "読む"
+  );
+}
+
 function metaLine(work) {
   const parts = [];
   if (work.creator) parts.push(work.creator);
@@ -292,7 +330,8 @@ function workCard(work) {
     coverImg(work),
     el("div", { class: "ttl" }, work.title || "(タイトルなし)"),
     el("div", { class: "meta" }, metaLine(work)),
-    el("div", { class: "meta" }, badges(work))
+    el("div", { class: "meta" }, badges(work)),
+    readLink(work)
   );
   return card;
 }
@@ -309,7 +348,8 @@ function workRow(work) {
       el("div", { class: "ttl" }, work.title || "(タイトルなし)"),
       el("div", { class: "meta" }, metaLine(work)),
       el("div", { class: "meta" }, badges(work))
-    )
+    ),
+    readLink(work)
   );
 }
 
@@ -371,16 +411,17 @@ async function openDetail(key) {
   const root = $("detail-root");
   root.innerHTML = "";
 
-  const readBtn = work.detail_url
+  const readUrl = readUrlFor(work);
+  const readBtn = readUrl
     ? el(
         "a",
         {
           class: "btn read",
-          href: work.detail_url,
+          href: readUrl,
           target: "_blank",
           rel: "noopener",
         },
-        "読む (公式サイト)"
+        readLabelFor(work)
       )
     : null;
 
