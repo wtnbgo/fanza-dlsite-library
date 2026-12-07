@@ -86,13 +86,21 @@
    * - レビュー作成リンク /review/add/{code}/
    * - #tab3 付き商品リンク (断片を除いてから商品コードを解釈し、
    *   商品一覧にあるコードと一致するものだけをマーカーとして数える)
-   * 戻り値: { ownedCodes, reviewCodes, tab3Codes, counts }
+   * 戻り値: { ownedCodes, reviewCodes, tab3Codes, counts, fallback }
    *   ownedCodes は products の出現順で、重複は除く。
    *   counts: { distinctCodes, reviewMarkers, tab3Markers, ownedCodes,
    *             fallback }
    *   fallback は「商品はあるのに所蔵が1件も決まらなかった」場合に
-   *   true になる。呼び出し側はこのとき従来方式 (商品を全件採用)
-   *   に倒して取りこぼしを防ぐ。
+   *   true になる。counts の中とトップレベルの両方に返す (呼び出し
+   *   側はトップレベルの pairing.fallback を見ること。以前は counts
+   *   の中だけにあり、呼び出し側がトップレベルを見て常に undefined
+   *   になり、フォールバックが発動しない不具合があった)。
+   *   呼び出し側は fallback のとき従来方式 (商品を全件採用) に
+   *   倒して取りこぼしを防ぐ。
+   *   なお実ページでは href のマーカー自体が存在しないことが実地で
+   *   分かったため (下記 hasOwnedCardText のコメント参照)、
+   *   コレクターの所蔵判定は v1.4.7 以降テキストマーカー方式に
+   *   移行した。この関数は href ベースの突き合わせとして残す。
    */
   function pairOwnedWorks(products, hrefs) {
     const list = products || [];
@@ -128,18 +136,45 @@
         ownedCodes.push(p.code);
       }
     }
+    const fallback = ownedCodes.length === 0 && productCodes.size > 0;
     return {
       ownedCodes,
       reviewCodes: Array.from(reviewCodes),
       tab3Codes: Array.from(tab3Codes),
+      fallback,
       counts: {
         distinctCodes: productCodes.size,
         reviewMarkers,
         tab3Markers,
         ownedCodes: ownedCodes.length,
-        fallback: ownedCodes.length === 0 && productCodes.size > 0,
+        fallback,
       },
     };
+  }
+
+  /*
+   * カード内のリーフテキスト列に、所蔵カードの目印の文言があるかを
+   * 判定する純粋関数。
+   *
+   * 実ページの所蔵カードには「購入済み最新巻のレビューを書く」
+   * 「単行本一覧」という表示があるが、どちらも href を持たない
+   * JS 駆動のクリック可能要素で、リンクとしては現れない (この
+   * サイトのページネーションと同じパターン)。2026-12-07 の実地
+   * 診断 (v1.4.4) では商品リンク54件・コード26種に対し
+   * /review/add/ リンク 0件・#tab3 リンク 0件だった。そのため
+   * 所蔵カードの特定は href ではなく表示テキストで行う。
+   * entries: [{ text, isLink }] の配列 (文字列だけの配列でもよい)。
+   * 「最近チェックした作品」カルーセルのタイルにはどちらの文言も
+   * 無いため false になる。
+   */
+  function hasOwnedCardText(entries) {
+    for (const entry of entries || []) {
+      const isObj = entry != null && typeof entry === "object";
+      const text = normaliseLeafText(isObj ? entry.text : entry);
+      if (!text) continue;
+      if (text === "単行本一覧" || text.includes("レビューを書く")) return true;
+    }
+    return false;
   }
 
   /*
@@ -251,6 +286,7 @@
     productCodeFromHref,
     reviewCodeFromHref,
     pairOwnedWorks,
+    hasOwnedCardText,
     creatorFromLeafTexts,
     parseTotal,
     expectedPages,

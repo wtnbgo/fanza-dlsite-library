@@ -332,6 +332,64 @@ test("pairOwnedWorks: マーカーが無ければ fallback が立つ", () => {
   assert.equal(empty.counts.fallback, false);
 });
 
+test("pairOwnedWorks: fallback はトップレベルにも返る (counts と同値)", () => {
+  // 呼び出し側は pairing.fallback (トップレベル) を見る。以前は
+  // counts の中だけにあり、トップレベルは常に undefined で
+  // フォールバックが発動しなかった
+  const products = [{ code: "b111aaa00001" }, { code: "b222bbb00002" }];
+  const noMarkers = B.pairOwnedWorks(products, [
+    "https://book.dmm.co.jp/product/100/b111aaa00001/",
+  ]);
+  assert.equal(noMarkers.fallback, true);
+  assert.equal(noMarkers.counts.fallback, true);
+  // マーカーで所蔵が決まればトップレベルでも false
+  const withMarker = B.pairOwnedWorks(products, [
+    "https://book.dmm.co.jp/review/add/b111aaa00001/",
+  ]);
+  assert.equal(withMarker.fallback, false);
+  assert.equal(withMarker.counts.fallback, false);
+  // 商品自体が無ければフォールバック先も無いので立たない
+  const empty = B.pairOwnedWorks([], []);
+  assert.equal(empty.fallback, false);
+  assert.equal(empty.counts.fallback, false);
+});
+
+test("hasOwnedCardText: 所蔵カードの文言を検出する", () => {
+  // 実地確認した所蔵カードのリーフテキスト列。レビュー/単行本一覧の
+  // 要素は href を持たない JS 駆動のため、文言で判定する
+  const shelfCard = [
+    { text: "常識改変による性交の実践", isLink: true },
+    { text: "完結", isLink: false },
+    { text: "角煮煮", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: false },
+    { text: "単行本一覧", isLink: false },
+  ];
+  assert.equal(B.hasOwnedCardText(shelfCard), true);
+  // どちらか一方の文言だけでも検出する (文字列だけの配列でもよい)
+  assert.equal(B.hasOwnedCardText(["タイトル", "単行本一覧"]), true);
+  assert.equal(
+    B.hasOwnedCardText(["タイトル", "購入済み最新巻のレビューを書く"]),
+    true
+  );
+});
+
+test("hasOwnedCardText: カルーセルのタイルには目印が無い", () => {
+  // 「最近チェックした作品」カルーセルの宣伝タイルの表示 (著者は
+  // リンク、割引表示と試し読みがあり、レビュー/単行本一覧は無い)
+  const tile = [
+    { text: "でっかいチ○コで好き放題", isLink: true },
+    { text: "著者名", isLink: true },
+    { text: "50%OFF", isLink: false },
+    { text: "最大3%pt還元", isLink: false },
+    { text: "1巻を試し読み", isLink: false },
+  ];
+  assert.equal(B.hasOwnedCardText(tile), false);
+  assert.equal(B.hasOwnedCardText([]), false);
+  assert.equal(B.hasOwnedCardText(null), false);
+  assert.equal(B.hasOwnedCardText(undefined), false);
+});
+
 test("pairOwnedWorks: 商品一覧に無いコードのマーカーでは所蔵にならない", () => {
   const products = [{ code: "b111aaa00001" }];
   const r = B.pairOwnedWorks(products, [

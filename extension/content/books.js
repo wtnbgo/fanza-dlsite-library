@@ -17,22 +17,27 @@
  * 無いため空にする。work_id は商品リンク /product/{数字}/{コード}/
  * のコード側。抽出は「全○件」カウンタから辿れる所蔵グリッド内に
  * 限る (グリッドを特定できない場合は文書全体にフォールバックする)。
- * 所蔵作品の判定は、商品リンクと所蔵マーカー (同じコードへの
- * レビュー作成リンク /review/add/{code}/ か、#tab3 付き商品リンク)
- * を別々に集め、コードの突き合わせで行う (判定は lib/books.js の
- * pairOwnedWorks)。v1.4.3 では両者が同じカード要素内にある前提で
- * 商品リンクから祖先を遡ったが、実ページではその前提が成り立たず
- * 0件になったため、この分離方式に改めた。ページ下部の「最近チェック
- * した作品」カルーセルのカードにはマーカーが無いため、未所蔵の
- * 宣伝タイルは拾わない (所蔵作品がカルーセルにも出る場合はグリッド
- * 側の商品情報が使われる)。マーカーが1つも見つからず所蔵が決まら
- * ない場合は、従来方式 (商品リンクを全件採用) に倒して取りこぼしを
- * 防ぎ、その旨を完了メッセージに残す。
+ * 所蔵作品の判定は、当初は所蔵カードにだけ現れるリンク (レビュー
+ * 作成リンク /review/add/{code}/ や #tab3 付き商品リンク) を
+ * マーカーにしていたが、実ページにはそのような href を持つ要素が
+ * 存在しないことが実地で分かった (2026-12-07 の v1.4.4 の診断:
+ * 商品リンク54件・コード26種に対し review 0件・tab3 0件)。
+ * 「購入済み最新巻のレビューを書く」「単行本一覧」の要素は実在する
+ * が、どちらも href を持たない JS 駆動のクリック可能要素で
+ * (ページネーションと同じパターン)、リンクとしては現れない。
+ * そのため所蔵カードの特定は表示テキストで行う: 商品リンクから
+ * 祖先を遡り、相異なる商品コードが1種のまま保たれる範囲で、
+ * 「単行本一覧」または「レビューを書く」を含む文言を持つ最小の
+ * 部分木をカードのルートとする (文言の判定は lib/books.js の
+ * hasOwnedCardText)。ページ下部の「最近チェックした作品」
+ * カルーセルのタイルにはどちらの文言も無いため、未所蔵の宣伝
+ * タイルは拾わない。カードが1つも特定できない場合は、従来方式
+ * (商品リンクを全件採用) に倒して取りこぼしを防ぎ、その旨を
+ * 完了メッセージに残す。
  * 著者はリンクではなくプレーンテキストで出るため、クラス名やリンク
- * 先のヒューリスティクスでは取れない。所蔵マーカーのアンカーから
- * 祖先を遡り、タイトルを含む最小の部分木をカード相当とみなして、
- * その中のリーフテキストを文書順に走査して拾う (判定は lib/books.js
- * の creatorFromLeafTexts)。
+ * 先のヒューリスティクスでは取れない。特定したカードルート内の
+ * リーフテキストを文書順に走査して拾う (判定は lib/books.js の
+ * creatorFromLeafTexts)。
  */
 (function () {
   const C = window.__lcCore;
@@ -157,6 +162,8 @@
    * 抽出範囲内の商品リンクから商品マップを作る。コードの初出が優先
    * だが、タイトル・表紙が空のエントリは後の出現で補う (タイトル
    * だけのアンカーが画像アンカーより先に来る場合があるため)。
+   * 各エントリには初出のアンカー要素も保持する (カードルートを
+   * 探すときの遡り起点にする。後の出現では差し替えない)。
    * 戻り値: { products (出現順の配列), byCode (Map), anchors (有効な
    * 商品リンクの総数。重複を含む) }
    */
@@ -205,41 +212,47 @@
       } catch (e) {
         /* そのまま使う */
       }
-      const entry = { code, title, cover_url: cover, detail_url: detail };
+      const entry = { code, title, cover_url: cover, detail_url: detail, anchor: a };
       byCode.set(code, entry);
       products.push(entry);
     }
     return { products, byCode, anchors };
   }
 
-  /*
-   * 文書全体から所蔵マーカーのアンカーをコード別に集める。所蔵の
-   * 判定自体は pairOwnedWorks が href の一覧から行うので、ここでは
-   * 著者抽出の起点になるアンカー要素 (コードごとに初出のもの) と、
-   * 判定に渡す href の一覧を返す。
-   * - レビュー作成リンク /review/add/{code}/ (優先)
-   * - 「単行本一覧」リンク /product/{数字}/{code}/#tab3 (商品マップに
-   *   あるコードのものだけ)
-   * 「最近チェックした作品」カルーセルのカードにはどちらも無い。
-   */
-  function collectMarkerAnchors(doc, byCode) {
-    const review = new Map();
-    const tab3 = new Map();
-    const hrefs = [];
-    for (const a of doc.querySelectorAll("a[href]")) {
-      const h = a.getAttribute("href") || "";
-      hrefs.push(h);
-      const rc = B.reviewCodeFromHref(h);
-      if (rc) {
-        if (!review.has(rc)) review.set(rc, a);
-        continue;
-      }
-      if (h.includes("#tab3")) {
-        const code = B.productCodeFromHref(h.split("#")[0]);
-        if (code && byCode.has(code) && !tab3.has(code)) tab3.set(code, a);
-      }
+  // 部分木内に現れる相異なる商品コードの集合 (ルート要素自体が
+  // 商品リンクの場合も数える)。カードルートの遡りで、隣のカードを
+  // 巻き込む手前で止めるために使う。
+  function subtreeCodes(root) {
+    const codes = new Set();
+    if (!root.querySelectorAll) return codes;
+    if (root.tagName === "A") {
+      const self = B.productCodeFromHref(root.getAttribute("href") || "");
+      if (self) codes.add(self);
     }
-    return { hrefs, review, tab3 };
+    for (const a of root.querySelectorAll('a[href*="/product/"]')) {
+      const code = B.productCodeFromHref(a.getAttribute("href") || "");
+      if (code) codes.add(code);
+    }
+    return codes;
+  }
+
+  /*
+   * 商品リンクから祖先を遡り、所蔵カードのルートを探す。相異なる
+   * 商品コードが1種のまま保たれる範囲で、「単行本一覧」または
+   * 「レビューを書く」を含む文言 (lib/books.js の hasOwnedCardText)
+   * を持つ最小の部分木がカードルート。2種目が加わる階層では止める
+   * (その場合はカードを特定できなかったとして null)。
+   * 「最近チェックした作品」カルーセルのタイルにはどちらの文言も
+   * 無いため、そちらのリンクからはカードルートが見つからない。
+   */
+  function findCardRoot(anchor) {
+    let node = anchor;
+    for (let level = 0; level <= 12 && node && node.nodeType === 1; level += 1) {
+      if (subtreeCodes(node).size > 1) return null;
+      if (B.hasOwnedCardText(leafTextEntries(node))) return node;
+      node = node.parentElement;
+    }
+    return null;
   }
 
   // 部分木の中から著者を拾う。まず従来のヒューリスティクス (author 系
@@ -266,30 +279,6 @@
     return creator;
   }
 
-  /*
-   * 所蔵マーカーのアンカーから祖先を遡り、タイトルを正確に含む最小の
-   * 部分木をカード相当とみなして著者を拾う。商品リンクとマーカーが
-   * 近い祖先を共有しなくても、マーカー側から辿ればカードの情報
-   * ブロックに届く想定。どの階層にもタイトルが無ければ4階層目の
-   * 部分木で試し、それも無ければ "" を返す。
-   */
-  function creatorFromMarkerAnchor(anchor, title) {
-    if (!anchor) return "";
-    const wanted = String(title || "").replace(/\s+/g, " ").trim();
-    let node = anchor;
-    let level4 = null;
-    for (let level = 0; level <= 12 && node && node.nodeType === 1; level += 1) {
-      if (level === 4) level4 = node;
-      if (wanted) {
-        const texts = leafTextEntries(node).map((e) => e.text);
-        if (texts.includes(wanted)) return creatorInSubtree(node, title);
-      }
-      node = node.parentElement;
-    }
-    if (level4) return creatorInSubtree(level4, title);
-    return "";
-  }
-
   function toRow(p, creator) {
     return {
       source: SOURCE,
@@ -304,32 +293,34 @@
   }
 
   /*
-   * 現在の文書から作品行を取り出す。商品リンク (グリッド内) と
-   * 所蔵マーカー (文書全体) を別々に集め、コードの突き合わせで
-   * 所蔵作品を決めるため、カードの DOM 構造には依存しない。
+   * 現在の文書から作品行を取り出す。商品リンク (グリッド内) を
+   * 集め、コードごとに商品リンクから遡って所蔵カードのルートを
+   * 特定する (findCardRoot)。カードが特定できたコードだけを
+   * 所蔵作品として、カードルート内から著者を拾って行にする。
    * 戻り値は { rows, diag }。diag は診断用の件数で、0件終了時の
-   * メッセージにそのまま使える形にしてある。所蔵が1件も決まら
-   * なければ従来方式 (商品を全件採用、著者なし) に倒し、
+   * メッセージにそのまま使える形にしてある。カードが1つも特定
+   * できなければ従来方式 (商品を全件採用、著者なし) に倒し、
    * diag.fallback を立てる。行のマージは lib/books.js の mergeRows。
    */
   function extractPage(doc) {
     const scope = findGridRoot(doc) || doc;
     const collected = collectProducts(scope);
-    const markers = collectMarkerAnchors(doc, collected.byCode);
-    const pairing = B.pairOwnedWorks(collected.products, markers.hrefs);
-    const diag = Object.assign(
-      { productAnchors: collected.anchors },
-      pairing.counts
-    );
     const rows = [];
-    if (pairing.fallback) {
-      for (const p of collected.products) rows.push(toRow(p, ""));
-      return { rows, diag };
+    let cardRoots = 0;
+    for (const p of collected.products) {
+      const root = findCardRoot(p.anchor);
+      if (!root) continue;
+      cardRoots += 1;
+      rows.push(toRow(p, creatorInSubtree(root, p.title)));
     }
-    for (const code of pairing.ownedCodes) {
-      const p = collected.byCode.get(code);
-      const anchor = markers.review.get(code) || markers.tab3.get(code);
-      rows.push(toRow(p, creatorFromMarkerAnchor(anchor, p.title)));
+    const diag = {
+      productAnchors: collected.anchors,
+      distinctCodes: collected.products.length,
+      cardRoots,
+      fallback: collected.products.length > 0 && cardRoots === 0,
+    };
+    if (diag.fallback) {
+      return { rows: collected.products.map((p) => toRow(p, "")), diag };
     }
     return { rows, diag };
   }
@@ -424,12 +415,12 @@
     advancing = false;
     if (list.length === 0) {
       // 次の失敗が自己診断できるよう、最終ページの抽出診断 (商品
-      // リンク数・コード種数・マーカー数) を文面に含める
+      // リンク数・コード種数・カード特定数) を文面に含める
       const d = job.diag || {};
       const summary =
         "作品が1件も取れませんでした（商品リンク" + (d.productAnchors || 0) +
-        "件・コード" + (d.distinctCodes || 0) + "種・マーカー review " +
-        (d.reviewMarkers || 0) + "件/tab3 " + (d.tab3Markers || 0) +
+        "件・コード" + (d.distinctCodes || 0) + "種・カード特定" +
+        (d.cardRoots || 0) +
         "件）。ページ構造が変わっている可能性があります。";
       C.finishOverlay(summary, true);
       C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
