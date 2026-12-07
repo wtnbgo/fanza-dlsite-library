@@ -453,6 +453,9 @@ if (f.year &&!(w.purchase_date || "").startsWith(f.year)) return false;
 if (f.read_status && w.read_status!== f.read_status) return false;
 if (f.enriched === "yes" &&!w.enriched_at) return false;
 if (f.enriched === "no" && w.enriched_at) return false;
+// "failed" は store.listWorks が付ける enrich_failed フラグで判定する
+// (試行記録がある = 直近の詳細収集が完了しなかった作品)
+if (f.enriched === "failed" &&!w.enrich_failed) return false;
 if (f.user_tag &&!(w.user_tags || []).includes(f.user_tag)) return false;
 if (f.meta_tag &&!(w.meta_tags || []).includes(f.meta_tag)) return false;
 if (f.shelf &&!(w.shelf_ids || []).map(String).includes(String(f.shelf))) return false;

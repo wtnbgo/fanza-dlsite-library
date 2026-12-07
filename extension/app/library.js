@@ -126,7 +126,8 @@ async function refreshHeaderStats() {
     (s) => sourceLabel(s) + " " + (st.per_source[s] || 0) + "件"
   ).join(" / ");
   $("hdr-stats").textContent =
-    "全 " + st.total + " 件 (" + per + ") / 詳細収集済み " + st.enriched + " 件";
+    "全 " + st.total + " 件 (" + per + ") / 詳細収集済み " + st.enriched + " 件" +
+    (st.enrich_failed ? " / 収集失敗 " + st.enrich_failed + " 件" : "");
 }
 
 /* ---- タブ切り替え ---- */
@@ -400,6 +401,8 @@ function kv(label, value) {
 async function openDetail(key) {
   const work = await store.getWork(key);
   if (!work) return;
+  // 詳細収集の失敗情報 (失敗記録がある作品だけ)
+  const failure = await store.enrichFailureFor(key);
   const shelves = await store.listShelves();
   const shelfNames = shelves
     .filter((s) => work.shelf_ids.includes(s.id))
@@ -459,6 +462,20 @@ async function openDetail(key) {
       : []),
     kv("既読状態", work.read_status),
     kv("拡張メタ", work.enriched_at ? "収集済み (" + work.enriched_at + ")" : "未収集"),
+    ...(failure
+      ? [
+          kv("詳細収集の失敗", failure.last_reason || "（理由の記録なし）"),
+          kv(
+            "失敗の試行回数",
+            failure.attempts +
+              " 回" +
+              (failure.gave_up
+                ? " (試行上限に達したため自動収集の対象外)"
+                : "")
+          ),
+          kv("最終試行", failure.last_attempt_at),
+        ]
+      : []),
     kv("取り込み日", work.added_at || work.first_seen_at),
     kv("自分のタグ", (work.user_tags || []).join(", ")),
     kv("公式タグ", (work.meta_tags || []).join(", ")),

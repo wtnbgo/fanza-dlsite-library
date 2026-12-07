@@ -1048,6 +1048,14 @@ async function runDetailItemsStep(items, store) {
         skipped: true,
         reason: "詳細ページの URL を特定できませんでした",
       };
+      // スキップも理由つきで失敗として記録する (どの作品がなぜ
+      // 集められないかを後から特定できるように。試行回数が上限に
+      // 達したら対象から外れる)
+      await store.recordEnrichFailure(
+        item.key,
+        false,
+        "詳細ページの URL を特定できませんでした"
+      );
     }
   }
   // ポップアップ表示用の進捗カウンタ。総数は対象全件 (URL を組み立て
@@ -1153,17 +1161,21 @@ async function runDetailItemsStep(items, store) {
               : "結果が返りませんでした";
             resultsByKey[item.key] = { ok: false, reason };
             failCount += 1;
-            // 失敗は試行として数える (販売停止等は即座に打ち切る)
-            await store.recordEnrichFailure(item.key, !!(entry && entry.notFound));
+            // 失敗は理由つきで試行として数える (販売停止等は即座に打ち切る)
+            await store.recordEnrichFailure(
+              item.key,
+              !!(entry && entry.notFound),
+              reason
+            );
           }
         } else if (step.kind === "item-failed") {
           resultsByKey[item.key] = { ok: false, reason: step.reason };
           failCount += 1;
-          await store.recordEnrichFailure(item.key, false);
+          await store.recordEnrichFailure(item.key, false, step.reason);
         } else if (step.kind === "recreate") {
           resultsByKey[item.key] = { ok: false, reason: "処理が中断されました" };
           failCount += 1;
-          await store.recordEnrichFailure(item.key, false);
+          await store.recordEnrichFailure(item.key, false, "処理が中断されました");
           sup.recreations += 1;
           const nextItem = visitItems[i + 1] || null;
           if (nextItem) {

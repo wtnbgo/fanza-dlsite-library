@@ -389,6 +389,95 @@ test("詳細収集キュー: 再対象のブックスも試行上限で gave_up 
   assert.deepEqual(await store.listPendingDetails(500), []);
 });
 
+test("詳細収集の失敗情報: 理由の記録・絞り込み・統計", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_doujin", work_id: "d_000001", title: "失敗した作品", creator: "", category: "", purchase_date: "2026-01-01" },
+    { source: "fanza_doujin", work_id: "d_000002", title: "未試行の作品", creator: "", category: "", purchase_date: "2026-02-01" },
+    { source: "fanza_books", work_id: "b0000000001", title: "未充足の作品", creator: "", category: "", purchase_date: "", added_at: "2026-03-01T00:00:00+0900" },
+  ]);
+  const failKey = model.workKey("fanza_doujin", "d_000001");
+  const missingKey = model.workKey("fanza_books", "b0000000001");
+
+  // 失敗記録が無ければ null
+  assert.equal(await store.enrichFailureFor(failKey), null);
+
+  // 理由つきで記録すると、理由・回数・最終試行が引ける
+  await store.recordEnrichFailure(failKey, false, "サイトのエラーページに移動しました");
+  const f1 = await store.enrichFailureFor(failKey);
+  assert.equal(f1.attempts, 1);
+  assert.equal(f1.gave_up, false);
+  assert.equal(f1.last_reason, "サイトのエラーページに移動しました");
+  assert.ok(f1.last_attempt_at);
+
+  // 理由なしの記録では前回の理由が残り、新しい理由では上書きされる
+  await store.recordEnrichFailure(failKey, false);
+  assert.equal(
+    (await store.enrichFailureFor(failKey)).last_reason,
+    "サイトのエラーページに移動しました"
+  );
+  await store.recordEnrichFailure(failKey, false, "年齢確認を通過できませんでした");
+  const f3 = await store.enrichFailureFor(failKey);
+  assert.equal(f3.attempts, 3);
+  assert.equal(f3.last_reason, "年齢確認を通過できませんでした");
+
+  // 訪問はできたが期待項目が欠けた場合も、欠けた項目名入りの理由で残る
+  await store.applyEnrichResult(missingKey, { release_date: "2025-01-01" });
+  const fm = await store.enrichFailureFor(missingKey);
+  assert.ok(fm);
+  assert.match(fm.last_reason, /期待項目が未充足/);
+  assert.match(fm.last_reason, /購入日/);
+  assert.match(fm.last_reason, /出版社/);
+
+  // 「収集失敗」絞り込みは失敗記録のある作品だけを返し、失敗情報も付く
+  const failed = await store.listWorks({ enriched: "failed" });
+  assert.deepEqual(
+    failed.works.map((w) => w.work_id).sort(),
+    ["b0000000001", "d_000001"]
+  );
+  const failedRow = failed.works.find((w) => w.work_id === "d_000001");
+  assert.equal(failedRow.enrich_failed, true);
+  assert.equal(
+    failedRow.enrich_failure.last_reason,
+    "年齢確認を通過できませんでした"
+  );
+  // 既存の絞り込みは従来どおり (未収集と失敗は別々に数える)
+  assert.equal((await store.listWorks({ enriched: "no" })).total, 2);
+  assert.equal((await store.listWorks({ enriched: "" })).total, 3);
+
+  // model.filterWorks 単体でも enriched=failed は enrich_failed で判定する
+  const direct = model.filterWorks(
+    [
+      { key: "a", enrich_failed: true },
+      { key: "b", enrich_failed: false },
+      { key: "c" },
+    ],
+    { enriched: "failed" }
+  );
+  assert.deepEqual(direct.map((w) => w.key), ["a"]);
+
+  // 統計にも失敗件数が出る
+  assert.equal((await store.stats()).enrich_failed, 2);
+
+  // 期待項目が揃うと失敗記録は消え、絞り込み・統計からも外れる
+  await store.applyEnrichResult(missingKey, {
+    purchase_date: "2026-12-04",
+    category: "アダルトマンガ単行本",
+    publisher: "出版社A",
+    label: "レーベルA",
+  });
+  assert.equal(await store.enrichFailureFor(missingKey), null);
+  assert.equal((await store.listWorks({ enriched: "failed" })).total, 1);
+  assert.equal((await store.stats()).enrich_failed, 1);
+
+  // gave_up した作品も失敗として引け、印が付く
+  await store.recordEnrichFailure(failKey, true, "販売停止のため詳細ページが開けませんでした");
+  const fg = await store.enrichFailureFor(failKey);
+  assert.equal(fg.gave_up, true);
+  assert.equal(fg.last_reason, "販売停止のため詳細ページが開けませんでした");
+  assert.equal((await store.listWorks({ enriched: "failed" })).total, 1);
+});
+
 test("listPendingDetails: DLsite BJ は URL が組み立てられず null で返る", async () => {
   const store = newStore();
   await store.importRows([

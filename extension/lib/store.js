@@ -13,7 +13,10 @@
  *   shelves        id 自動採番 {id, name, description, created_at}
  *   shelf_works    key = [shelf_id, work_key] {shelf_id, work_key, position}
  *   sync_runs      id 自動採番 {id, kind, source, note, added, updated, created_at}
- *   enrich_attempts key = work_key {work_key, attempts, last_attempt_at, gave_up}
+ *   enrich_attempts key = work_key
+ *     {work_key, attempts, last_attempt_at, gave_up, last_reason}
+ *     詳細収集が完了しなかった作品だけが残る (成功で削除)。
+ *     last_reason は直近の失敗理由 (旧レコードには無い場合がある)
  *
  * 作品レコードの項目は Python 版 works テーブル + user_tags / meta_tags の
  * 配列を内包した形。加えて added_at (取り込み日) を保持する:
@@ -683,6 +686,15 @@
 
     async function listWorks(filters, opts = {}) {
       const works = await exportWorks();
+      // 詳細収集の失敗情報を各作品へ付ける (「収集失敗」絞り込みと
+      // 一覧での失敗表示用)。試行記録がある = 直近の収集が完了
+      // しなかった作品。export 用の形には含めない一時的な付加情報
+      const failures = await enrichFailureMap();
+      for (const w of works) {
+        const failure = failures.get(w.key) || null;
+        w.enrich_failed = !!failure;
+        w.enrich_failure = failure;
+      }
       const filtered = model.filterWorks(works, filters || {});
       const total = filtered.length;
       const sorted = model.sortWorks(
@@ -732,7 +744,15 @@
         perSource[w.source] = (perSource[w.source] || 0) + 1;
         if (w.enriched_at) enriched += 1;
       }
-      return { total: works.length, per_source: perSource, enriched };
+      // 収集失敗 = 試行記録が残っている作品数 (成功で消えるため、
+      // 残っているのは直近の収集が完了しなかった作品だけ)
+      const attempts = await backend.getAll("enrich_attempts");
+      return {
+        total: works.length,
+        per_source: perSource,
+        enriched,
+        enrich_failed: attempts.length,
+      };
     }
 
     /* ---- 本棚 ---- */
@@ -1105,6 +1125,14 @@
       komiflo: ["publisher", "label"],
     };
 
+    // 期待項目の表示名 (未充足の失敗理由に使う)
+    const DETAIL_FIELD_LABELS = {
+      purchase_date: "購入日",
+      category: "カテゴリー",
+      publisher: "出版社",
+      label: "レーベル",
+    };
+
     function missingDetailFields(work) {
       const fields = DETAIL_EXPECTED_FIELDS[work.source] || [];
       return fields.filter((f) => !work[f]);
@@ -1131,17 +1159,50 @@
       return null;
     }
 
-    async function recordEnrichFailure(workKey, giveUpNow = false) {
+    async function recordEnrichFailure(workKey, giveUpNow = false, reason = "") {
       const row = await backend.get("enrich_attempts", workKey);
       const attempts = (row ? row.attempts || 0 : 0) + 1;
       const gaveUp = giveUpNow || attempts >= MAX_ATTEMPTS ? 1 : 0;
+      // 理由はジョブ側が付けた文言をそのまま残す (どの作品がなぜ
+      // 失敗したかを後から特定できるように)。空なら前回の理由を
+      // 引き継ぐ (理由なしの記録で既存の理由を消さない)
+      const lastReason =
+        String(reason || "").trim().slice(0, 300) ||
+        (row ? row.last_reason || "" : "");
       await backend.put("enrich_attempts", {
         work_key: workKey,
         attempts,
         last_attempt_at: model.nowIso(),
         gave_up: gaveUp,
+        last_reason: lastReason,
       });
-      return { attempts, gave_up: !!gaveUp };
+      return { attempts, gave_up: !!gaveUp, last_reason: lastReason };
+    }
+
+    // 試行記録1件の公開形 (gave_up は真偽値、理由なしは "")
+    function normaliseAttemptRow(row) {
+      if (!row) return null;
+      return {
+        attempts: row.attempts || 0,
+        last_attempt_at: row.last_attempt_at || null,
+        gave_up: !!row.gave_up,
+        last_reason: row.last_reason || "",
+      };
+    }
+
+    // 作品1件の詳細収集の失敗情報。失敗記録が無ければ null
+    async function enrichFailureFor(workKey) {
+      return normaliseAttemptRow(await backend.get("enrich_attempts", workKey));
+    }
+
+    // 全作品分の失敗情報 (work_key → 公開形)。一覧の「収集失敗」
+    // 絞り込みと統計に使う
+    async function enrichFailureMap() {
+      const map = new Map();
+      for (const row of await backend.getAll("enrich_attempts")) {
+        map.set(row.work_key, normaliseAttemptRow(row));
+      }
+      return map;
     }
 
     /*
@@ -1218,8 +1279,16 @@
         rec.meta_tags = dedupe(parsed.meta_tags);
       }
       await backend.put("works", rec);
-      if (missingDetailFields(rec).length > 0) {
-        await recordEnrichFailure(workKey, false);
+      const missing = missingDetailFields(rec);
+      if (missing.length > 0) {
+        // 訪問は完了したが期待項目が埋まらなかった、も失敗として
+        // 理由つきで記録する (何が欠けたかまで分かるように)
+        const labels = missing.map((f) => DETAIL_FIELD_LABELS[f] || f);
+        await recordEnrichFailure(
+          workKey,
+          false,
+          "期待項目が未充足: " + labels.join("、")
+        );
       } else {
         await backend.delete("enrich_attempts", workKey);
       }
@@ -1361,6 +1430,7 @@
       listKomifloPendingDetails,
       missingDetailFields,
       recordEnrichFailure,
+      enrichFailureFor,
       applyEnrichResult,
       enrichQueueStats,
     };
