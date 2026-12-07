@@ -1,17 +1,20 @@
 "use strict";
 /*
- * 統合蔵書ライブラリ — 公開ページのパーサ (app/public_fetch.py の移植)
+ * 統合蔵書ライブラリ — 詳細ページのパーサ (app/public_fetch.py の移植)
  *
- * ログイン不要の公開詳細ページの HTML 文字列から、拡張メタ
+ * 詳細ページの HTML 文字列から、拡張メタ
  * (発売日・ページ数・シリーズ・公式タグ) を抽出する純粋関数群。
- * DOM には依存しない (文字列処理のみ) ため、オフスクリーンドキュメント・
+ * DOM には依存しない (文字列処理のみ) ため、コンテンツスクリプト・
  * サービスワーカー・Node テストのどこでも同じコードが動く。
+ * 拡張内蔵版の詳細収集は、タブで実際に開いた描画済みページの HTML を
+ * コンテンツスクリプト (content/detail.js) からこのパーサへ渡す。
  *
  * - DMM (FANZA同人 / FANZAブックス): 作品情報は <dt>ラベル</dt><dd>値</dd>
  *   の並びで出るため、ラベル文字列で引く。ブックスの購入日は公開ページには
  *   出ないが、ログイン済みで取得した HTML に購入済みブロックが含まれて
  *   いれば、その「購入日」も抽出して結果に含める (公開ページでは含まれない)。
- *   ブックスの「カテゴリー」は種別 (category) として返す (ブックスのみ)。
+ *   ブックスの「カテゴリー」は種別 (category)、「出版社」は publisher、
+ *   「掲載誌・レーベル」は label として返す (ブックスのみ)。
  * - DLsite: 作品ページの SSR ペイロード (devalue 形式) を解決する。
  *   発売日は release_date (Unix 時刻)、シリーズは title.title_name、
  *   ジャンルは genres の genre_name 群 (custom_genres は混入物なので使わない)。
@@ -221,11 +224,22 @@
     const result = parseDmm(html);
     // 「カテゴリー」はブックスの種別 (category) として返す。
     // 同人の種別はマイライブラリ一覧由来のため、ここでは扱わない。
+    // 「出版社」と「掲載誌・レーベル」は基本情報の publisher / label
+    // として返す (同人にはこの形の項目が無いため、ブックスのみ)。
     const info = dmmInfoMap(html);
     if ("カテゴリー" in info) {
       const category = textOf(info["カテゴリー"]);
       if (category) result.category = category;
     }
+    if ("出版社" in info) {
+      const publisher = textOf(info["出版社"]);
+      if (publisher) result.publisher = publisher;
+    }
+    const labelText =
+      ("掲載誌・レーベル" in info && textOf(info["掲載誌・レーベル"])) ||
+      ("レーベル" in info && textOf(info["レーベル"])) ||
+      "";
+    if (labelText) result.label = labelText;
     return result;
   }
 

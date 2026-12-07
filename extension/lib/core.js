@@ -351,14 +351,15 @@
   }
 
   /*
-   * 描画済みページから集めた詳細情報 (拡張メタ) を内蔵アプリへ適用する。
-   * バックグラウンド fetch では読めないページ (Komiflo 等) 用。
+   * 描画済み詳細ページから集めた1作品分の詳細情報 (拡張メタ) を
+   * 内蔵アプリへ適用する。詳細収集ジョブ (タブ順次遷移方式) の
+   * コンテンツスクリプトが、作品ページごとに呼ぶ。
    * 失敗したら null を返す。
    */
-  function applyEnrichment(entries, note) {
+  function applyDetail(entry, note) {
     return sendToWorker({
-      type: "LC_APPLY_ENRICHMENT",
-      entries,
+      type: "LC_APPLY_DETAIL",
+      entry,
       note,
       jobId: state.jobId || null,
     });
@@ -458,7 +459,7 @@
     reportProgress,
     saveResult,
     importRows,
-    applyEnrichment,
+    applyDetail,
     applyReceiptDates,
     importSummary,
     runCollection,

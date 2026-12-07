@@ -26,7 +26,7 @@
   <!-- 一覧 -->
   <section id="tab-list" class="tab-page">
     <form id="filters" class="filters">
-      <label>キーワード <input type="text" id="f-q" placeholder="タイトル / 著者・サークル"></label>
+      <label>キーワード <input type="text" id="f-q" placeholder="タイトル / 著者・サークル / 出版社・レーベル"></label>
       <label>ソース <select id="f-source"></select></label>
       <label>種別 <select id="f-category"></select></label>
       <label>著者・サークル <select id="f-creator"></select></label>
@@ -148,7 +148,7 @@
       <button type="button" id="export-csv" class="btn sub">CSV で書き出す</button>
     </p>
 
-    <h2>詳細収集 (公開ページからの自動収集)</h2>
+    <h2>詳細収集 (タブ順次遷移方式)</h2>
     <div id="enrich-panel"></div>
 
     <h2>拡張メタの適用</h2>
@@ -186,12 +186,13 @@
       開始します。取れた目録は自動でこのアプリに取り込まれ、あわせて
       CSV もダウンロードされます (CSV は他の実装への取り込みにも使えます)。</p>
     <h2>詳細収集 (拡張メタ)</h2>
-    <p>作品の詳細情報 (発売日・ページ数・シリーズ・公式タグ) は、ログイン不要の
-      公開ページから少しずつ自動で集めます (1分に1件まで、1日の上限つき)。
-      403 / 429・ログイン壁・CAPTCHA を検出したら自動で中断し、
-      「データ・設定」から手動で再開するまで止まります。
-      FANZAブックスの購入日はログイン時のページにしか出ないため、
-      この自動収集では埋まりません (目録側の収集で入る項目です)。</p>
+    <p>作品の詳細情報 (発売日・ページ数・シリーズ・公式タグ・出版社・レーベル) は、
+      拡張機能が1つのタブを作品ページへ順に遷移させ、描画済みページから
+      収集します (全ソース共通)。ログインした状態で読むため、FANZAブックスの
+      購入日 (購入済み欄) のようにログイン時の表示でしか出ない項目も取れます。
+      ポップアップまたは「データ・設定」の「詳細収集を開始」から実行し、
+      作品詳細の「詳細を再取得」では1作品だけを対象にできます。
+      ログイン壁・CAPTCHA を検出したら、その時点で中断します。</p>
     <h2>購入日が無い作品の並び順</h2>
     <p>購入日が取れない作品は、購入日ソートでは「取り込み日」で代用して
       並べます (購入日が新しい順の位置づけが崩れないようにするため)。
@@ -213,9 +214,10 @@
 
 <script src="../lib/model.js"></script>
 <script src="../lib/komiflo.js"></script>
+<script src="../lib/parse.js"></script>
+<script src="../lib/enrich.js"></script>
 <script src="../lib/store.js"></script>
 <script src="../lib/idb_backend.js"></script>
-<script src="../lib/enrich.js"></script>
 <script src="library.js"></script>
 </body>
 </html>

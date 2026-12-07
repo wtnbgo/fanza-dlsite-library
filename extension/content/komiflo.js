@@ -24,12 +24,15 @@
  *    (購入日は購入明細コレクターが別途埋める)。
  * 2. 作品ページ (/item/{数値ID}) の詳細収集 (単品モード)。
  *    詳細ページは SPA 描画 + bot 保護で fetch では読めないため、
- *    ワーカーが1つのタブを購入一覧で温めてから作品ページへ順に
- *    遷移させ、各ページで LC_START を受けたこのスクリプトが
- *    描画済みの DOM から読む。配信開始日・ページ数・出版社名・
- *    レーベル・種類・ファイル形式・ジャンルタグ・表紙 (og:image、
- *    署名クエリを落とす) を取り、拡張メタとして内蔵アプリへ
- *    適用し、作品ごとの結果を LC_DONE で返す。
+ *    ワーカーの統一詳細収集ジョブが1つのタブを購入一覧で温めてから
+ *    作品ページへ順に遷移させ、各ページで LC_START を受けたこの
+ *    スクリプトが描画済みの DOM から読む。配信開始日・ページ数・
+ *    出版社名 (publisher)・レーベル (label)・種類・ファイル形式・
+ *    ジャンルタグ・表紙 (og:image、署名クエリを落とす) を取り、
+ *    拡張メタとして内蔵アプリへ適用し、作品ごとの結果を LC_DONE
+ *    で返す。配信開始日とページ数はページ下部の作品情報セクション
+ *    にあり遅延描画されるため、抽出前に末尾までスクロールして
+ *    描画を促してから読む。
  */
 (function () {
   const C = window.__lcCore;
@@ -496,8 +499,11 @@
     }
   }
 
-  // 作品情報として拾う項目ラベル (extra に入る)
-  const DETAIL_EXTRA_LABELS = ["ページ数", "出版社名", "レーベル", "種類", "ファイル形式"];
+  // 作品情報として拾う項目ラベル (extra に入る)。
+  // 出版社名・レーベルは基本情報フィールド (publisher / label) として
+  // 別に返すため、extra には入れない (描画判定の目印としては使う)。
+  const DETAIL_EXTRA_LABELS = ["ページ数", "種類", "ファイル形式"];
+  const DETAIL_GATE_LABELS = ["ページ数", "出版社名", "レーベル", "種類", "ファイル形式"];
 
   /*
    * 作品ページの詳細セクションが描画済みかどうか。
@@ -511,18 +517,56 @@
   function itemDetailRendered() {
     if (labelValue("配信開始日")) return true;
     if (document.querySelector('a[href*="tags="]')) return true;
-    for (const label of DETAIL_EXTRA_LABELS) {
+    for (const label of DETAIL_GATE_LABELS) {
       if (labelValue(label)) return true;
     }
     return false;
   }
 
-  async function waitForItemRender() {
-    for (let waited = 0; waited < 20000; waited += 400) {
+  const ITEM_SCROLL_STEP_MS = 350;
+  const ITEM_SCROLL_MAX_MS = 12000;
+  const ITEM_DATE_WAIT_MS = 8000;
+
+  /*
+   * ページ末尾まで段階的にスクロールし、下部の作品情報セクション
+   * (配信開始日・ページ数など) の遅延描画を促す。配信開始日が出たら
+   * 早期に抜ける。末尾に到達してそれ以上スクロールできない場合は、
+   * 少し待ってから抜ける (描画待ちは呼び出し側で続ける)。
+   */
+  async function scrollThroughPage() {
+    let waited = 0;
+    while (waited < ITEM_SCROLL_MAX_MS) {
       C.checkCancelled();
-      if (itemDetailRendered()) return true;
+      if (labelValue("配信開始日")) return;
+      const before = window.scrollY;
+      window.scrollBy(0, Math.floor(window.innerHeight * 0.9));
+      await C.sleep(ITEM_SCROLL_STEP_MS);
+      waited += ITEM_SCROLL_STEP_MS;
+      const doc = document.documentElement;
+      const atBottom =
+        window.scrollY + window.innerHeight >= (doc.scrollHeight || 0) - 4;
+      if (atBottom && window.scrollY === before) {
+        await C.sleep(600);
+        return;
+      }
+    }
+  }
+
+  /*
+   * 描画完了を待つ。まず末尾までスクロールして下部セクションの
+   * 描画を促し、配信開始日の値が出るまで待つ (上部の項目だけで
+   * 「描画済み」と判定すると、配信開始日とページ数を取りこぼす)。
+   * スクロールし切っても配信開始日が出ない作品は、従来の目印
+   * (作品情報の項目・タグ) で判定する。
+   */
+  async function waitForItemRender() {
+    await scrollThroughPage();
+    for (let waited = 0; waited < ITEM_DATE_WAIT_MS; waited += 400) {
+      C.checkCancelled();
+      if (labelValue("配信開始日")) return true;
       await C.sleep(400);
     }
+    if (labelValue("配信開始日")) return true;
     return itemDetailRendered();
   }
 
@@ -548,9 +592,20 @@
       extra,
       meta_tags: readTags(),
     };
+    // 出版社名・レーベルは基本情報フィールドとして返す (extra には入れない)
+    const publisher = labelValue("出版社名");
+    if (publisher) entry.publisher = publisher;
+    const label = labelValue("レーベル");
+    if (label) entry.label = label;
     if (cover) entry.cover_url = cover;
 
-    if (!entry.release_date && !entry.meta_tags.length && !Object.keys(extra).length) {
+    if (
+      !entry.release_date &&
+      !entry.meta_tags.length &&
+      !Object.keys(extra).length &&
+      !entry.publisher &&
+      !entry.label
+    ) {
       throw new C.StopError("詳細項目を1つも抽出できませんでした。描画が終わる前に読み取った可能性があります。");
     }
     return entry;
@@ -558,7 +613,7 @@
 
   // エントリを内蔵アプリへ適用する。成否と失敗理由を返す。
   async function applyItemEntry(entry) {
-    const resp = await C.applyEnrichment([entry], "Komiflo 作品ページから詳細収集");
+    const resp = await C.applyDetail(entry, "Komiflo 作品ページから詳細収集");
     if (!resp) {
       return { ok: false, reason: "内蔵アプリへの適用ができませんでした" };
     }
@@ -570,15 +625,15 @@
 
   /* ================= 作品詳細の単品収集 =================
    *
-   * ワーカーが1つのタブを購入一覧で温めてから作品ページへ順に
-   * 遷移させ、作品ごとに LC_START (source: komiflo_item、対象の
-   * work_id つき) を送ってくる。このページでは、詳細セクションの
-   * 描画を待って抽出・適用し、作品1件分の結果を LC_DONE で返す。
-   * ジョブ状態はページ側に持たない (進捗・結果の集計・タブの
-   * 監視と復旧はすべてワーカー側の責務)。
+   * ワーカーの統一詳細収集ジョブが1つのタブを購入一覧で温めてから
+   * 作品ページへ順に遷移させ、作品ごとに LC_START (source: "detail"、
+   * work: {source: "komiflo", work_id} つき) を送ってくる。この
+   * ページでは、詳細セクションの描画を待って抽出・適用し、作品
+   * 1件分の結果を LC_DONE で返す。ジョブ状態はページ側に持たない
+   * (進捗・結果の集計・タブの監視と復旧はすべてワーカー側の責務)。
    */
 
-  const ITEM_SOURCE = "komiflo_item";
+  const ITEM_SOURCE = "detail";
 
   let itemCollecting = false;
 
@@ -596,13 +651,13 @@
   async function collectItemDetail(msg) {
     if (itemCollecting) return;
     itemCollecting = true;
-    const workId = String(msg.work_id || "");
+    const workId = String((msg.work && msg.work.work_id) || msg.work_id || "");
     C.state.jobId = msg.jobId;
     // この作品だけの失敗 (ジョブは止めず、結果として返す)
     const itemFail = (reason) => ({
       ok: true,
       summary: "Komiflo 作品詳細: " + reason,
-      results: [{ work_id: workId, ok: false, reason }],
+      results: [{ source: SOURCE, work_id: workId, ok: false, reason }],
     });
     try {
       C.createOverlay("統合蔵書コレクター: Komiflo 作品詳細");
@@ -640,7 +695,12 @@
           ? "Komiflo 作品詳細を取り込みました"
           : "Komiflo 作品詳細の取り込みに失敗しました: " + applied.reason,
         results: [
-          { work_id: workId, ok: applied.ok, reason: applied.reason || "" },
+          {
+            source: SOURCE,
+            work_id: workId,
+            ok: applied.ok,
+            reason: applied.reason || "",
+          },
         ],
       });
     } catch (e) {
@@ -698,13 +758,14 @@
     })();
   } else if (ITEM_RE.test(location.pathname)) {
     // 作品詳細の単品収集: ワーカーが作品ページへ遷移させてから
-    // LC_START (対象の work_id つき) を送ってくる。通常の作品ページ
+    // LC_START (対象の work つき) を送ってくる。通常の作品ページ
     // 表示では何もしない (開始メッセージが来た場合だけ動く)。
     chrome.runtime.onMessage.addListener((msg) => {
       if (!msg || msg.type !== "LC_START" || msg.source !== ITEM_SOURCE) return;
       // ワーカー発行のジョブ ID を伴わない開始は受け付けない
       if (!msg.jobId || typeof msg.jobId !== "string") return;
-      if (!msg.work_id) return;
+      if (msg.work && msg.work.source !== SOURCE) return;
+      if (!msg.work && !msg.work_id) return;
       collectItemDetail(msg);
     });
   }

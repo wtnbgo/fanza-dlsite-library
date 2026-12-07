@@ -4,21 +4,22 @@
  *
  * 役割:
  * - コンテンツスクリプトの目録収集結果 (LC_IMPORT_ROWS) を IndexedDB へ取り込む
- * - chrome.alarms (1分間隔) で詳細収集を少しずつ進める。取得はログイン不要の
- *   公開ページのみで、ブラウザ自身の Cookie を使う (年齢確認は普段の
- *   ブラウジングで通過済みのことが多い)。解析は lib/parse.js をワーカー内で
- *   直接呼ぶ。停止条件 (403/429・ログイン壁・CAPTCHA) に当たったら中断し、
- *   アプリ画面から手動で再開するまで止める
- * - アプリ画面・ポップアップへの統計と設定の受け渡し
+ * - 詳細収集ジョブ (全ソース共通): 1つのタブを作品ページへ順に遷移
+ *   させ、描画済みページ上のコンテンツスクリプトに1件ずつ抽出・適用
+ *   させる (タブ順次遷移方式。旧来の chrome.alarms + fetch による
+ *   バックグラウンド自動収集は廃止した)。ポップアップの
+ *   「詳細収集を開始」と、アプリの作品詳細の「詳細を再取得」
+ *   (1作品だけ強制実行) から起動する
+ * - アプリ画面・ポップアップへの統計の受け渡し
  */
 importScripts(
   "lib/model.js",
   "lib/komiflo.js",
   "lib/jobstate.js",
-  "lib/store.js",
-  "lib/idb_backend.js",
   "lib/parse.js",
-  "lib/enrich.js"
+  "lib/enrich.js",
+  "lib/store.js",
+  "lib/idb_backend.js"
 );
 
 const model = self.__lcModel;
@@ -59,182 +60,6 @@ function namedError(name, message) {
   e.name = name;
   return e;
 }
-
-/* ---- 公開ページの取得 (年齢確認ゲート対応) ---- */
-
-const FETCH_TIMEOUT_MS = 60 * 1000; // 応答が無いまま固まるのを防ぐ上限
-
-async function fetchOnce(url, counter) {
-  // 日次上限はリクエスト総数で数える (監査 F8): 実際に fetch する
-  // たびに呼び出し元のカウンタを進める
-  if (counter) counter.requests = (counter.requests || 0) + 1;
-  let resp;
-  // fetch にタイムアウトが無いと、応答しない接続で詳細収集 tick が
-  // 永久に止まり (ticking が戻らない)、以後の収集が全て止まる。
-  // 中断は通常の取得失敗 (FetchError) として扱う。
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  let html;
-  try {
-    resp = await fetch(url, {
-      credentials: "include",
-      headers: { "Accept-Language": "ja,en;q=0.5" },
-      signal: controller.signal,
-    });
-    // 本文の読み込みまで同じタイマーの対象にする
-    html = await resp.text();
-  } catch (e) {
-    throw namedError("FetchError", "取得に失敗しました: " + url + ": " + e.message);
-  } finally {
-    clearTimeout(timer);
-  }
-  // 401 (認証壁) と 503 (混雑・メンテナンス) も停止条件として扱う
-  if (
-    resp.status === 401 ||
-    resp.status === 403 ||
-    resp.status === 429 ||
-    resp.status === 503
-  ) {
-    throw namedError("BlockedError", "HTTP " + resp.status + ": " + url);
-  }
-  if (resp.status === 404 || resp.status === 410) {
-    throw namedError("NotFoundError", "HTTP " + resp.status + ": " + url);
-  }
-  if (!resp.ok) {
-    throw namedError("FetchError", "HTTP " + resp.status + ": " + url);
-  }
-  return { finalUrl: resp.url, html };
-}
-
-/*
- * 詳細収集 fetch のリダイレクト先として許すホスト (監査 F2)。
- * credentials 付きで自動追従するため、想定外のホストへ飛ばされた
- * 場合は停止条件として扱う。
- */
-const FETCH_ALLOWED_HOSTS = new Set([
-  "www.dmm.co.jp",
-  "book.dmm.co.jp",
-  "accounts.dmm.co.jp",
-  "www.dlsite.com",
-  "login.dlsite.com",
-]);
-
-function assertFetchHost(url) {
-  let host = "";
-  try {
-    host = new URL(url).host;
-  } catch (e) {
-    /* URL として解釈できない場合も想定外として扱う */
-  }
-  if (!FETCH_ALLOWED_HOSTS.has(host)) {
-    throw namedError(
-      "BlockedError",
-      "想定外のホストへリダイレクトされました: " + url
-    );
-  }
-}
-
-async function fetchPublicPage(url, counter) {
-  let res = await fetchOnce(url, counter);
-  assertFetchHost(res.finalUrl);
-  if (enrich.isAgeCheckUrl(res.finalUrl)) {
-    // ブラウザで「同意する」を押すのと同じ declared=yes の URL を1回辿る
-    try {
-      await fetchOnce(enrich.ageGateUrl(url), counter);
-    } catch (e) {
-      if (e.name === "BlockedError") throw e;
-      // ゲート側の失敗は致命的でない (本体の再取得結果で判定する)
-    }
-    res = await fetchOnce(url, counter);
-    assertFetchHost(res.finalUrl);
-    if (enrich.isAgeCheckUrl(res.finalUrl)) {
-      throw namedError("BlockedError", "年齢確認を通過できませんでした: " + url);
-    }
-  }
-  const reason = enrich.blockedReason(res.finalUrl, res.html);
-  if (reason) throw namedError("BlockedError", reason + ": " + url);
-  return res;
-}
-
-/*
- * ---- HTML の解析 ----
- * パーサ (lib/parse.js) は DOMParser を使わず文字列処理だけで完結する
- * ため、オフスクリーンドキュメントは使わずワーカー内で直接呼ぶ
- * (監査 F6: offscreen 権限の削除)。
- */
-
-const parseLib = self.__lcParse;
-
-async function parseDetailPage(source, html) {
-  return parseLib.parseBySource(source, html);
-}
-
-/* ---- 詳細収集の1ステップ ---- */
-
-let ticking = false;
-
-async function enrichOne(store, settings, work) {
-  const label = work.source + "/" + work.work_id + " 「" + work.title + "」";
-  const url = enrich.detailUrlFor(work);
-  const counter = { requests: 0 };
-  try {
-    if (!url) throw namedError("FetchError", "詳細 URL がありません");
-    const { html } = await fetchPublicPage(url, counter);
-    const parsed = await parseDetailPage(work.source, html);
-    await store.applyEnrichResult(work.key, parsed);
-    settings.doneToday += 1;
-    settings.lastRunAt = model.nowIso();
-    settings.lastMessage = "収集しました: " + label;
-  } catch (e) {
-    if (e.name === "BlockedError") {
-      settings.suspended = true;
-      settings.suspendReason = e.message;
-      settings.suspendedAt = model.nowIso();
-      settings.lastMessage = "停止条件のため収集を中断しました: " + e.message;
-    } else if (e.name === "NotFoundError") {
-      await store.recordEnrichFailure(work.key, true);
-      settings.lastMessage = "販売停止等のため対象から外しました: " + label;
-    } else {
-      const r = await store.recordEnrichFailure(work.key, false);
-      settings.lastMessage =
-        "収集に失敗しました (" + r.attempts + "/" + enrich.MAX_ATTEMPTS + "): " +
-        label + ": " + e.message;
-    }
-  }
-  settings.requestsToday =
-    (settings.requestsToday || 0) + counter.requests;
-  await enrich.saveSettings(chrome.storage.local, settings);
-}
-
-async function tick() {
-  if (ticking) return;
-  ticking = true;
-  try {
-    const settings = await enrich.loadSettings(chrome.storage.local);
-    if (!settings.enabled || settings.suspended) return;
-    if (settings.doneToday >= settings.dailyMax) return;
-    // 日次上限はリクエスト総数でも判定する (年齢確認の往復や失敗分を含む)
-    if ((settings.requestsToday || 0) >= settings.dailyMax) return;
-    const store = await getStore();
-    const work = await store.nextEnrichWork();
-    if (!work) return;
-    await enrichOne(store, settings, work);
-  } catch (e) {
-    console.error("[lc-enrich]", e);
-  } finally {
-    ticking = false;
-  }
-}
-
-function ensureAlarm() {
-  chrome.alarms.create(enrich.ALARM_NAME, { periodInMinutes: 1 });
-}
-
-chrome.runtime.onInstalled.addListener(ensureAlarm);
-chrome.runtime.onStartup.addListener(ensureAlarm);
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === enrich.ALARM_NAME) tick();
-});
 
 /*
  * 既存レコードの表紙 URL 修復 (DMM 系 CDN のサイズサフィックス除去)。
@@ -303,6 +128,39 @@ chrome.runtime.onStartup.addListener(() => {
   runKomifloEnrichedRepair();
 });
 runKomifloEnrichedRepair();
+
+/*
+ * 出版社・レーベルの基本情報フィールドへの昇格修復 (旧形式では extra
+ * に保持されていた値を publisher / label へ引き上げる)。修復パスと
+ * 同じタイミングに走らせる。冪等 (ワーカーの寿命内では1回だけ実行)。
+ */
+let publisherLabelRepairPromise = null;
+function runPublisherLabelRepair() {
+  if (!publisherLabelRepairPromise) {
+    publisherLabelRepairPromise = (async () => {
+      try {
+        const store = await getStore();
+        const r = await store.repairPublisherLabelFields();
+        if (r.updated > 0) {
+          console.info(
+            "[lc-fields] 出版社・レーベルを基本情報へ引き上げました: " + r.updated + "件"
+          );
+        }
+      } catch (e) {
+        console.error("[lc-fields]", e);
+      }
+    })();
+  }
+  return publisherLabelRepairPromise;
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  runPublisherLabelRepair();
+});
+chrome.runtime.onStartup.addListener(() => {
+  runPublisherLabelRepair();
+});
+runPublisherLabelRepair();
 
 /* ---- 「開いて収集」ジョブランナー ----
  *
@@ -543,7 +401,7 @@ async function forceCancelJob() {
   }
   try {
     const jobState = jobLib.createJobState(chrome.storage.session);
-    const sources = [...Object.keys(JOB_SOURCES), "komiflo_item"];
+    const sources = [...Object.keys(JOB_SOURCES), "komiflo_item", "detail"];
     for (const source of sources) {
       await jobState.clear(source);
       await jobRegistry.clear(source);
@@ -649,9 +507,9 @@ async function findOrCreateTab(spec) {
 
 // コンテンツスクリプトの注入が終わっていない間は少し待って送り直す。
 // 成功したら null、失敗したら最後のエラーを返す。
-// extra は LC_START に載せる追加フィールド (Komiflo 作品詳細の
-// 対象作品 ID など)。コレクター側は同じジョブ ID の再送を無視する
-// ため、リトライで二重に開始されることはない。
+// extra は LC_START に載せる追加フィールド (詳細収集の対象作品など)。
+// コレクター側は同じジョブ ID の再送を無視する / 作品単位で冪等に
+// 振る舞うため、リトライで二重に開始されることはない。
 async function trySendStart(tabId, source, jobId, extra) {
   let lastError = null;
   for (let i = 0; i < START_RETRY_COUNT; i++) {
@@ -748,21 +606,26 @@ async function runCatalogStep(source, stepLabel) {
 }
 
 /*
- * Komiflo 作品詳細は「1つのタブで作品ページを順に開く」方式で収集する。
+ * 詳細収集 (全ソース共通、タブ順次遷移方式)
  *
- * 作品ページ (/item/{id}) は SPA 描画 + bot 保護で fetch では読めず、
- * 詳細は表示後の API 読み込みで初めて描画される。そのため、ワーカー
- * がタブを1つ開いて作品ページへ順に遷移させ、描画済みページ上の
- * コンテンツスクリプト (content/komiflo.js の単品モード) に1件ずつ
- * 抽出・適用させ、作品ごとの LC_DONE を集める。
+ * 作品の詳細情報は、ワーカーがタブを1つ開いて作品ページへ順に
+ * 遷移させ、描画済みページ上のコンテンツスクリプトに1件ずつ
+ * 抽出・適用させる。1件が終わったら間を空けず次へ進む (放置して
+ * 動かす前提で、速度より確実さを取る)。方式を全ソースで統一した
+ * 理由は、取得経路ごとに挙動が違うことによる取りこぼし (公開
+ * ページの HTML にしか無い項目と、ログイン後の表示でしか出ない
+ * 項目の混在) を無くすため。描画済みページを読むため、ブックスの
+ * 購入日 (購入済み欄) のようにログイン時の表示でしか出ない項目も
+ * そのまま取れる。
  *
- * 遷移の起点は必ず購入一覧にする: 新規タブで作品ページを直接開くと
- * 空ページ・404 になることが実地で分かっており、ストアのページを
- * 一度表示した同じタブから遷移するのが安定して開ける経路である
- * (2026-12-07 ユーザー実地確認)。以前は一覧ページ内のツアー
- * (カードのメニュー→「i」ボタン) で遷移していたが、作品 ID の
- * 体系違いが直った後は直接遷移で安定するため、この単純な方式に
- * 置き換えた。
+ * ソースごとの下準備 (温め):
+ * - Komiflo: 新規タブで作品ページを直接開くと空ページ・404 に
+ *   なることが実地で分かっているため、まず購入一覧を表示した
+ *   同じタブから遷移する (タブがストア外にいる場合のみ温め直す)
+ * - DMM (ブックス・同人): 年齢確認に落ちたら、ブラウザで
+ *   「同意する」を押すのと同じ declared=yes の URL を1回辿って
+ *   作品ページへ入り直す
+ * - DLsite: そのまま作品ページへ遷移する
  *
  * ワーカーは各作品のステップを監視する (ウォッチドッグ)。実地では
  * サイト側のアラート "{}" → /error/404 のあとジョブが「収集中…」
@@ -771,35 +634,55 @@ async function runCatalogStep(source, stepLabel) {
  * - タブが /error/... に一定時間留まれば、その作品を
  *   「サイトのエラーページに移動しました」の失敗として記録し、
  *   次の作品へ進む (次の遷移がエラーページを置き換える)
+ * - ログイン壁の URL に一定時間留まれば停止条件としてジョブを
+ *   中断する (部分結果は残す)
  * - 1件のステップが一定時間進まなければ (アラートで止まっている
  *   等)、その作品を「処理が中断されました」の失敗として記録し、
- *   タブを閉じて (アラートも消える) 新しいタブを購入一覧で
- *   温め直してから残りの作品を続ける
- * - タブの再作成が上限に達したら、ここまでの部分結果でジョブを
- *   終える (ステップごとの制限時間と強制終了は従来どおり最終防波堤)
+ *   タブを閉じて (アラートも消える) 新しいタブで残りの作品を
+ *   続ける。再作成が上限に達したら部分結果でジョブを終える
  * 判断規則自体は lib/komiflo.js の tourWatchdogAction をそのまま
  * 使う (lastBeatAt にはステップ開始時刻を渡し、ステップ内の前進を
  * ハートビート代わりにする)。
  */
+const DETAIL_JOB_SOURCE = "detail";
 const KOMIFLO_LIST_URL = "https://store.komiflo.com/item/list/mycontents";
 
-const ITEM_STEP_TIMEOUT_MS = 180 * 1000; // 1件の LC_DONE 待ちの上限 (最終防波堤)
-const ITEM_WARMUP_SETTLE_MS = 3000; // 一覧表示後、作品ページへ移るまでの追加の待ち
-const ITEM_ERROR_URL_MS = 10 * 1000; // /error/ に留まったら失敗として次へ進むまでの時間
-const ITEM_STALL_MS = 120 * 1000; // 1件がこの時間進まなければ停滞とみなす
-const ITEM_MAX_RECREATIONS = 2; // 停滞復旧でのタブ再作成の上限
+const DETAIL_STEP_TIMEOUT_MS = 180 * 1000; // 1件の LC_DONE 待ちの上限 (最終防波堤)
+const DETAIL_SETTLE_MS = 800; // 作品ページ到着後、開始までの短い描画待ち
+const DETAIL_WARMUP_SETTLE_MS = 3000; // Komiflo の温め後、作品ページへ移るまでの待ち
+const DETAIL_ERROR_URL_MS = 10 * 1000; // エラーページ・ログイン壁に留まったら次へ進む/中断するまでの時間
+const DETAIL_STALL_MS = 120 * 1000; // 1件がこの時間進まなければ停滞とみなす
+const DETAIL_MAX_RECREATIONS = 2; // 停滞復旧でのタブ再作成の上限
+const DETAIL_JOB_LIMIT = 500; // 1回のジョブで処理する対象の上限
+
+// タブを開く (作り直す) ときの最初の遷移先。Komiflo は購入一覧、
+// DMM は年齢確認ゲート経由 (着地は作品ページ)、DLsite は作品ページ。
+function detailWarmUrlFor(item) {
+  if (item.source === "komiflo") return KOMIFLO_LIST_URL;
+  if (item.source === "fanza_books" || item.source === "fanza_doujin") {
+    return enrich.ageGateUrl(item.detail_url);
+  }
+  return item.detail_url;
+}
+
+// 温め遷移の着地先 (読み込み完了の判定に使う)
+function detailWarmLandingFor(item) {
+  if (item.source === "komiflo") return KOMIFLO_LIST_URL;
+  return item.detail_url;
+}
 
 /*
  * 停滞復旧: 固まったタブを閉じて (表示中のアラートも一緒に消える)、
- * 新しいタブを購入一覧で開き直す (温め直し)。登録簿は新しいタブへ
- * 付け替える。呼び出し側は、固まった作品を失敗として記録してから
- * 次の作品へ進む。
+ * 次の作品向けの温め遷移で新しいタブを開き直す。登録簿は新しい
+ * タブへ付け替える。呼び出し側は、固まった作品を失敗として記録
+ * してから次の作品へ進む。
  */
-async function recreateKomifloItemTab(sup) {
+async function recreateDetailTab(sup, nextItem) {
   const oldTabId = sup.tabId;
-  const newTab = await chrome.tabs.create({ url: KOMIFLO_LIST_URL, active: true });
+  const url = nextItem ? detailWarmUrlFor(nextItem) : KOMIFLO_LIST_URL;
+  const newTab = await chrome.tabs.create({ url, active: true });
   sup.tabId = newTab.id;
-  await jobRegistry.register("komiflo_item", sup.jobId, newTab.id);
+  await jobRegistry.register(DETAIL_JOB_SOURCE, sup.jobId, newTab.id);
   if (oldTabId != null && oldTabId !== newTab.id) {
     try {
       await chrome.tabs.remove(oldTabId);
@@ -808,57 +691,105 @@ async function recreateKomifloItemTab(sup) {
     }
   }
   try {
-    await waitForTabComplete(newTab.id, KOMIFLO_LIST_URL);
+    await waitForTabComplete(
+      newTab.id,
+      nextItem ? detailWarmLandingFor(nextItem) : null
+    );
   } catch (e) {
     /* 読み込み待ちが失敗しても、次の作品の遷移と開始で吸収する */
   }
-  await sleepMs(ITEM_WARMUP_SETTLE_MS);
+  await sleepMs(
+    nextItem && nextItem.source === "komiflo"
+      ? DETAIL_WARMUP_SETTLE_MS
+      : TAB_SETTLE_MS
+  );
+}
+
+// 対象リストと作品ごとの結果から、ソース別 + 合計のサマリを作る
+function summariseDetailRun(items, resultsByKey) {
+  const per = new Map(); // source -> {total, ok, fail, skip}
+  let ok = 0;
+  let fail = 0;
+  let skip = 0;
+  for (const item of items) {
+    if (!per.has(item.source)) {
+      per.set(item.source, { total: 0, ok: 0, fail: 0, skip: 0 });
+    }
+    const p = per.get(item.source);
+    p.total += 1;
+    const r = resultsByKey[item.key];
+    if (r && r.ok) {
+      p.ok += 1;
+      ok += 1;
+    } else if (r && r.skipped) {
+      p.skip += 1;
+      skip += 1;
+    } else {
+      p.fail += 1;
+      fail += 1;
+    }
+  }
+  const parts = [];
+  for (const source of model.SOURCES) {
+    const p = per.get(source);
+    if (!p) continue;
+    parts.push(
+      model.SOURCE_LABELS[source] + " " + p.ok + "/" + p.total + "件成功"
+    );
+  }
+  return {
+    total: items.length,
+    okCount: ok,
+    failCount: fail,
+    skipCount: skip,
+    summary:
+      "詳細収集: " + ok + "件成功、" + fail + "件失敗、" + skip +
+      "件スキップ (対象 " + items.length + "件)" +
+      (parts.length ? " [" + parts.join(" / ") + "]" : ""),
+  };
 }
 
 /*
- * 復旧の上限に達した場合の終了処理: ここまでの部分結果に、処理中の
- * 作品と未処理の作品を「処理が中断されました」の失敗として足し、
- * 通常の LC_DONE と同じ形の結果を組み立てて返す。
+ * 復旧の上限到達・停止条件での終了処理: ここまでの部分結果に、
+ * 未処理の作品を「処理が中断されました」の失敗として足して
+ * サマリを組み立てる。
  */
-function finishKomifloItemsInterrupted(sup, items, resultsById) {
-  const results = { ...(resultsById || {}) };
+function finishDetailRunInterrupted(items, resultsByKey, message) {
+  const results = { ...resultsByKey };
   for (const item of items) {
-    const id = String(item.work_id);
-    if (!results[id]) {
-      results[id] = { ok: false, reason: "処理が中断されました" };
+    if (!results[item.key]) {
+      results[item.key] = { ok: false, reason: "処理が中断されました" };
     }
   }
-  const agg = komifloLib.summariseTourResults(items, results);
+  const agg = summariseDetailRun(items, results);
   return {
-    source: "komiflo_item",
-    ok: true,
+    ...agg,
     interrupted: true,
     summary:
-      "サイト側のエラーで中断しました（成功" +
-      agg.okCount +
-      "件・失敗" +
-      agg.failCount +
-      "件）",
-    results: agg.list,
-    jobId: sup.jobId,
+      message +
+      "（成功" + agg.okCount + "件・失敗" + agg.failCount +
+      "件・スキップ" + agg.skipCount + "件）",
   };
 }
 
 /*
  * 作品1件のステップを監視付きで実行する。タブを作品ページへ遷移
- * させ、読み込み完了後に LC_START (単品モード) を送り、作品ごとの
- * LC_DONE を待つ。監視の判断は tourWatchdogAction に委ねる。
+ * させ (Komiflo は必要なら購入一覧で温めてから)、到着を確認して
+ * LC_START (単品モード) を送り、作品ごとの LC_DONE を待つ。
+ * 監視の判断は tourWatchdogAction に委ねる。
  * 戻り値:
  * - { kind: "done", result }: LC_DONE が届いた (result はコレクターの結果)
  * - { kind: "item-failed", reason }: この作品だけの失敗 (エラーページ
- *   滞留、ページ側スクリプトへの接続失敗)。次の作品へ進んでよい
+ *   滞留、年齢確認を通過できない、ページ側スクリプトへの接続失敗)。
+ *   次の作品へ進んでよい
+ * - { kind: "blocked", reason }: 停止条件 (ログイン壁)。ジョブを中断する
  * - { kind: "recreate" }: 停滞。この作品は失敗として記録し、タブを
  *   作り直してから次の作品へ進む
  * - { kind: "giveup" }: 再作成の上限到達。部分結果でジョブを終える
  * 待機自体のエラー (制限時間・タブ閉鎖・強制終了) はそのまま投げる。
  */
-async function superviseKomifloItemStep(sup, item) {
-  const done = waitForDone("komiflo_item", ITEM_STEP_TIMEOUT_MS, "Komiflo 作品詳細", {
+async function superviseDetailItemStep(sup, item) {
+  const done = waitForDone(DETAIL_JOB_SOURCE, DETAIL_STEP_TIMEOUT_MS, "詳細収集", {
     jobId: sup.jobId,
     tabId: sup.tabId,
   });
@@ -877,12 +808,46 @@ async function superviseKomifloItemStep(sup, item) {
   );
   const stepStart = Date.now();
   let started = false; // LC_START を送れたか
+  let gated = false; // 年齢確認ゲートを辿ったか
   let errorSince = 0;
+  let blockedSince = 0;
+  let ageSince = 0;
+
+  // Komiflo は、タブがストア外にいる場合だけ購入一覧で温め直す
+  // (ストア内の作品ページからの直接遷移は安定している)
+  if (item.source === "komiflo") {
+    let host = "";
+    try {
+      const cur = await chrome.tabs.get(sup.tabId);
+      host = new URL(cur.url || "").host;
+    } catch (e) {
+      /* タブが取れなければ温めから始める */
+    }
+    if (host !== "store.komiflo.com") {
+      try {
+        await chrome.tabs.update(sup.tabId, { url: KOMIFLO_LIST_URL });
+        await waitForTabComplete(sup.tabId, KOMIFLO_LIST_URL);
+      } catch (e) {
+        /* 読み込み待ちが失敗しても、作品ページへの遷移で吸収する */
+      }
+      await sleepMs(DETAIL_WARMUP_SETTLE_MS);
+    }
+  }
+  // 作品ページへ遷移する (温めで既に着いている場合はそのまま)
   try {
-    await chrome.tabs.update(sup.tabId, { url: item.detail_url });
+    const cur = await chrome.tabs.get(sup.tabId);
+    if (
+      !(
+        cur.status === "complete" &&
+        enrich.detailUrlMatches(item.source, item.work_id, cur.url || "")
+      )
+    ) {
+      await chrome.tabs.update(sup.tabId, { url: item.detail_url });
+    }
   } catch (e) {
     /* タブが消えている場合は待機側のタブ削除監視が settle する */
   }
+
   while (!settled) {
     // 完了・強制終了への反応を鈍らせないよう、短い刻みで待つ
     for (let i = 0; i < 4 && !settled; i++) {
@@ -901,11 +866,44 @@ async function superviseKomifloItemStep(sup, item) {
       // てもステップの制限時間が最終防波堤になる)
       continue;
     }
+    const url = tab.url || "";
     let pathname = "";
     try {
-      pathname = new URL(tab.url || "").pathname;
+      pathname = new URL(url).pathname;
     } catch (e) {
       /* URL として解釈できなければ監視対象外として扱う */
+    }
+    // 年齢確認に落ちたら、同意ゲートを1回だけ辿って作品ページへ戻る
+    if (enrich.isAgeCheckUrl(url)) {
+      if (!gated) {
+        gated = true;
+        try {
+          await chrome.tabs.update(sup.tabId, {
+            url: enrich.ageGateUrl(item.detail_url),
+          });
+        } catch (e) {
+          /* 遷移できなければ滞留として扱う */
+        }
+        continue;
+      }
+      if (!ageSince) ageSince = Date.now();
+    } else {
+      ageSince = 0;
+    }
+    if (gated && ageSince && Date.now() - ageSince > DETAIL_ERROR_URL_MS) {
+      cancelDoneWaiter(DETAIL_JOB_SOURCE);
+      return { kind: "item-failed", reason: "年齢確認を通過できませんでした" };
+    }
+    // ログイン壁は停止条件: 一定時間留まったらジョブを中断する
+    const blocked = enrich.blockedReason(url, null);
+    if (blocked) {
+      if (!blockedSince) blockedSince = Date.now();
+    } else {
+      blockedSince = 0;
+    }
+    if (blocked && Date.now() - blockedSince > DETAIL_ERROR_URL_MS) {
+      cancelDoneWaiter(DETAIL_JOB_SOURCE);
+      return { kind: "blocked", reason: blocked };
     }
     const onErrorPage = pathname.startsWith("/error/");
     if (onErrorPage) {
@@ -913,24 +911,27 @@ async function superviseKomifloItemStep(sup, item) {
     } else {
       errorSince = 0;
     }
-    if (!started && !onErrorPage && tab.status === "complete") {
+    if (
+      !started &&
+      !onErrorPage &&
+      !blocked &&
+      tab.status === "complete" &&
+      enrich.detailUrlMatches(item.source, item.work_id, url)
+    ) {
       // 作品ページに着いて読み込みが終わったら、少し置いてから
       // 単品モードの収集を開始させる
-      const expected = "/item/" + item.work_id;
-      if (pathname === expected || pathname === expected + "/") {
-        await sleepMs(TAB_SETTLE_MS);
-        try {
-          await sendStart(sup.tabId, "komiflo_item", "Komiflo 作品詳細", sup.jobId, {
-            work_id: item.work_id,
-          });
-          started = true;
-        } catch (e) {
-          cancelDoneWaiter("komiflo_item");
-          return {
-            kind: "item-failed",
-            reason: "ページ側スクリプトに接続できませんでした",
-          };
-        }
+      await sleepMs(DETAIL_SETTLE_MS);
+      try {
+        await sendStart(sup.tabId, DETAIL_JOB_SOURCE, "詳細収集", sup.jobId, {
+          work: { source: item.source, work_id: item.work_id },
+        });
+        started = true;
+      } catch (e) {
+        cancelDoneWaiter(DETAIL_JOB_SOURCE);
+        return {
+          kind: "item-failed",
+          reason: "ページ側スクリプトに接続できませんでした",
+        };
       }
     }
     const action = komifloLib.tourWatchdogAction({
@@ -939,23 +940,23 @@ async function superviseKomifloItemStep(sup, item) {
       onErrorPage,
       errorSince,
       recreations: sup.recreations,
-      maxRecreations: ITEM_MAX_RECREATIONS,
-      errorUrlMs: ITEM_ERROR_URL_MS,
-      stallMs: ITEM_STALL_MS,
+      maxRecreations: DETAIL_MAX_RECREATIONS,
+      errorUrlMs: DETAIL_ERROR_URL_MS,
+      stallMs: DETAIL_STALL_MS,
     });
     if (action === "recover-error") {
-      cancelDoneWaiter("komiflo_item");
+      cancelDoneWaiter(DETAIL_JOB_SOURCE);
       return {
         kind: "item-failed",
         reason: "サイトのエラーページに移動しました",
       };
     }
     if (action === "recreate") {
-      cancelDoneWaiter("komiflo_item");
+      cancelDoneWaiter(DETAIL_JOB_SOURCE);
       return { kind: "recreate" };
     }
     if (action === "giveup") {
-      cancelDoneWaiter("komiflo_item");
+      cancelDoneWaiter(DETAIL_JOB_SOURCE);
       return { kind: "giveup" };
     }
   }
@@ -963,98 +964,134 @@ async function superviseKomifloItemStep(sup, item) {
   return { kind: "done", result };
 }
 
-// Komiflo 作品詳細の1ステップ: タブを1つ開いて購入一覧で温め、
-// 作品ページを順に開いて1件ずつ収集し、作品ごとの結果を集計して
-// 返す。タブはこのステップが所有し、終了時 (完了・失敗・強制終了)
-// に必ず閉じる (停滞復旧で作り直した場合は、その時点のタブを
-// 閉じる)。作品ごとのステップは監視付きで上限があるため、ジョブ
-// 全体が無言で固まることはない (最終的には強制終了でも止められる)。
-async function runKomifloItemsStep(items) {
+/*
+ * 詳細収集の本体: タブを1つ開いて最初の作品向けに温め、作品ページを
+ * 順に開いて1件ずつ収集し、作品ごとの結果を集計して返す。
+ * URL を組み立てられない作品 (DLsite の BJ 等) はタブを開かずに
+ * スキップとして数える。タブはこのステップが所有し、終了時
+ * (完了・失敗・強制終了) に必ず閉じる (停滞復旧で作り直した場合は、
+ * その時点のタブを閉じる)。作品ごとのステップは監視付きで上限が
+ * あるため、ジョブ全体が無言で固まることはない (最終的には
+ * 強制終了でも止められる)。
+ * items: store.listPendingDetails の形 [{key, source, work_id, title, detail_url}]
+ */
+async function runDetailItemsStep(items, store) {
+  const resultsByKey = {};
+  const visitItems = [];
+  for (const item of items) {
+    if (item.detail_url) {
+      visitItems.push(item);
+    } else {
+      resultsByKey[item.key] = {
+        ok: false,
+        skipped: true,
+        reason: "詳細ページの URL を特定できませんでした",
+      };
+    }
+  }
+  if (!visitItems.length) {
+    return summariseDetailRun(items, resultsByKey);
+  }
   await setJobStatus({
-    step: "作品詳細",
-    message: "Komiflo 購入一覧を開いています…",
+    step: "詳細収集",
+    message: "詳細収集のタブを開いています…",
   });
   const sup = {
     jobId: jobLib.newJobId(),
     tabId: null,
     recreations: 0,
   };
-  const tab = await chrome.tabs.create({ url: KOMIFLO_LIST_URL, active: true });
+  const first = visitItems[0];
+  const tab = await chrome.tabs.create({
+    url: detailWarmUrlFor(first),
+    active: true,
+  });
   sup.tabId = tab.id;
   try {
-    await jobRegistry.register("komiflo_item", sup.jobId, tab.id);
+    await jobRegistry.register(DETAIL_JOB_SOURCE, sup.jobId, tab.id);
     try {
-      await waitForTabComplete(tab.id, KOMIFLO_LIST_URL);
-      await sleepMs(ITEM_WARMUP_SETTLE_MS);
-      const resultsById = {};
-      let interrupted = null;
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        const id = String(item.work_id);
+      try {
+        await waitForTabComplete(tab.id, detailWarmLandingFor(first));
+      } catch (e) {
+        /* 読み込み待ちが失敗しても、各作品の遷移と開始で吸収する */
+      }
+      await sleepMs(
+        first.source === "komiflo" ? DETAIL_WARMUP_SETTLE_MS : TAB_SETTLE_MS
+      );
+      for (let i = 0; i < visitItems.length; i++) {
+        const item = visitItems[i];
         // 強制終了で登録簿が消えていたら、それ以上進めない
         // (待機が無い合間に強制終了された場合の取りこぼし防止)
-        if (!(await jobRegistry.check("komiflo_item", sup.jobId, sup.tabId))) {
+        if (!(await jobRegistry.check(DETAIL_JOB_SOURCE, sup.jobId, sup.tabId))) {
           throw namedError("StepError", "ジョブが強制終了されました");
         }
         await setJobStatus({
-          step: "作品詳細",
+          step: "詳細収集",
           message:
-            "Komiflo 作品詳細 " + (i + 1) + "/" + items.length + ": " +
-            (item.title || id),
+            "詳細収集 " + (i + 1) + "/" + visitItems.length + ": " +
+            model.SOURCE_LABELS[item.source] + " 「" + (item.title || item.work_id) + "」",
         });
-        const step = await superviseKomifloItemStep(sup, item);
+        const step = await superviseDetailItemStep(sup, item);
         if (step.kind === "giveup") {
-          interrupted = finishKomifloItemsInterrupted(sup, items, resultsById);
-          break;
+          return finishDetailRunInterrupted(
+            items,
+            resultsByKey,
+            "サイト側のエラーで中断しました"
+          );
+        }
+        if (step.kind === "blocked") {
+          return finishDetailRunInterrupted(
+            items,
+            resultsByKey,
+            "停止条件のため中断しました: " + step.reason
+          );
         }
         if (step.kind === "done") {
           if (!step.result.ok) {
             throw namedError(
               "StepError",
-              step.result.summary || "Komiflo 作品詳細の収集が失敗しました"
+              step.result.summary || "詳細収集が失敗しました"
             );
           }
           const entry = (step.result.results || []).find(
-            (r) => r && String(r.work_id) === id
+            (r) =>
+              r &&
+              r.source === item.source &&
+              String(r.work_id) === String(item.work_id)
           );
-          resultsById[id] = entry
-            ? { ok: !!entry.ok, reason: entry.reason || "" }
-            : { ok: false, reason: "結果が返りませんでした" };
+          if (entry && entry.ok) {
+            resultsByKey[item.key] = { ok: true, reason: "" };
+          } else {
+            const reason = entry
+              ? entry.reason || "収集に失敗しました"
+              : "結果が返りませんでした";
+            resultsByKey[item.key] = { ok: false, reason };
+            // 失敗は試行として数える (販売停止等は即座に打ち切る)
+            await store.recordEnrichFailure(item.key, !!(entry && entry.notFound));
+          }
         } else if (step.kind === "item-failed") {
-          resultsById[id] = { ok: false, reason: step.reason };
+          resultsByKey[item.key] = { ok: false, reason: step.reason };
+          await store.recordEnrichFailure(item.key, false);
         } else if (step.kind === "recreate") {
-          resultsById[id] = { ok: false, reason: "処理が中断されました" };
+          resultsByKey[item.key] = { ok: false, reason: "処理が中断されました" };
+          await store.recordEnrichFailure(item.key, false);
           sup.recreations += 1;
+          const nextItem = visitItems[i + 1] || null;
           await setJobStatus({
-            step: "作品詳細",
+            step: "詳細収集",
             message:
-              "Komiflo 作品詳細の応答が止まったため、タブを作り直して再開します (" +
+              "詳細収集の応答が止まったため、タブを作り直して再開します (" +
               sup.recreations +
               "/" +
-              ITEM_MAX_RECREATIONS +
+              DETAIL_MAX_RECREATIONS +
               ")…",
           });
-          await recreateKomifloItemTab(sup);
+          await recreateDetailTab(sup, nextItem);
         }
       }
-      if (interrupted) return interrupted;
-      const agg = komifloLib.summariseTourResults(items, resultsById);
-      return {
-        source: "komiflo_item",
-        ok: true,
-        summary:
-          "Komiflo 作品詳細: " +
-          agg.okCount +
-          "件成功、" +
-          agg.failCount +
-          "件失敗 (対象 " +
-          agg.list.length +
-          "件)",
-        results: agg.list,
-        jobId: sup.jobId,
-      };
+      return summariseDetailRun(items, resultsByKey);
     } finally {
-      await jobRegistry.clear("komiflo_item");
+      await jobRegistry.clear(DETAIL_JOB_SOURCE);
     }
   } finally {
     if (sup.tabId != null) {
@@ -1065,6 +1102,54 @@ async function runKomifloItemsStep(items) {
       }
     }
   }
+}
+
+// 詳細収集ジョブ (対象は store.listPendingDetails: 未収集 + 期待項目が
+// 欠けた収集済み)。1件の失敗でジョブ全体は止めず、作品ごとの結果を
+// 集計して返す。
+function startDetailJob() {
+  runJob("詳細収集", async () => {
+    const store = await getStore();
+    const pending = await store.listPendingDetails(DETAIL_JOB_LIMIT + 1);
+    if (!pending.length) return "詳細収集の対象はありません";
+    const truncated = pending.length > DETAIL_JOB_LIMIT;
+    const items = truncated ? pending.slice(0, DETAIL_JOB_LIMIT) : pending;
+    const r = await runDetailItemsStep(items, store);
+    return (
+      r.summary +
+      (truncated
+        ? " (対象が多いため今回は " + DETAIL_JOB_LIMIT +
+          " 件まで処理しました。残りは次回の実行で収集されます)"
+        : "")
+    );
+  });
+}
+
+// 1作品だけの詳細再取得 (アプリの作品詳細から)。対象判定 (未収集
+// かどうか・試行上限) を無視して強制的に訪問する。
+function startDetailOneJob(source, workId) {
+  runJob("詳細の再取得", async () => {
+    const store = await getStore();
+    const work = await store.getWorkBySourceId(source, workId);
+    if (!work) return "対象の作品が見つかりませんでした";
+    const url = enrich.detailUrlFor(work);
+    if (!url) {
+      return "詳細ページの URL を特定できないため、再取得できませんでした";
+    }
+    const r = await runDetailItemsStep(
+      [
+        {
+          key: work.key,
+          source: work.source,
+          work_id: work.work_id,
+          title: work.title,
+          detail_url: url,
+        },
+      ],
+      store
+    );
+    return r.summary;
+  });
 }
 
 function startSourceJob(source) {
@@ -1081,52 +1166,7 @@ function startKomifloBundle() {
     await runCatalogStep("komiflo_receipt", "購入明細 (2/2)");
     return (
       "Komiflo まとめて収集が完了しました (購入一覧・購入明細を取り込みました)。" +
-      "作品詳細は「Komiflo 作品詳細を収集」ボタンから別途収集できます。"
-    );
-  });
-}
-
-/*
- * Komiflo 作品詳細の収集本体 (単独ジョブ用)。詳細が未収集の作品を、
- * 1つのタブで作品ページを順に開いて収集する (方式の理由は
- * runKomifloItemsStep のコメント参照)。1件の失敗でジョブ全体は
- * 止めず、ステップが返した作品ごとの結果を集計して返す。
- * まとめて収集から分離した理由は、実地で1件の固まりがジョブ全体を
- * 止めてしまったため (2026-12-07)。
- */
-async function collectKomifloItemDetails() {
-  const store = await getStore();
-  const items = await store.listKomifloPendingDetails(60);
-  if (items.length === 0) return { total: 0, okCount: 0, failCount: 0 };
-  const result = await runKomifloItemsStep(items);
-  // 結果リストを work_id → 結果 の対応に戻し、対象リストに対する
-  // 集計を共通規則 (lib/komiflo.js) で行う。結果に無い作品は
-  // 「購入一覧で見つかりませんでした」の失敗として数える。
-  const byId = {};
-  for (const r of result.results || []) {
-    if (r && r.work_id) byId[String(r.work_id)] = r;
-  }
-  const agg = komifloLib.summariseTourResults(items, byId);
-  return {
-    total: items.length,
-    okCount: agg.okCount,
-    failCount: agg.failCount,
-    // ウォッチドッグが復旧を諦めて部分結果で終えた場合は、その旨の
-    // メッセージをジョブの最終表示として使う
-    interruptedSummary: result.interrupted ? result.summary || "" : "",
-  };
-}
-
-function startKomifloItemsJob() {
-  runJob("Komiflo 作品詳細", async () => {
-    const r = await collectKomifloItemDetails();
-    if (r.total === 0) {
-      return "詳細未収集の Komiflo 作品はありません";
-    }
-    if (r.interruptedSummary) return r.interruptedSummary;
-    return (
-      "Komiflo 作品詳細: " + r.okCount + "件取り込み、" + r.failCount + "件失敗" +
-      (r.failCount > 0 ? " (失敗した作品は次回の実行で再試行されます)" : "")
+      "作品詳細は「詳細収集」でまとめて収集できます。"
     );
   });
 }
@@ -1134,10 +1174,9 @@ function startKomifloItemsJob() {
 /* ---- メッセージ ----
  *
  * 送信元の検証方針 (監査 F4 / Codex §2):
- * - 制御系 (概要取得・詳細収集の再開/即時実行・ジョブ開始・ジョブ
- *   強制終了) は拡張機能のページ (ポップアップ / アプリ画面) からのみ
- *   受け付ける
- * - データ系 (取り込み・拡張メタ適用・明細適用) は、対象ソースの
+ * - 制御系 (概要取得・ジョブ開始・ジョブ強制終了) は拡張機能の
+ *   ページ (ポップアップ / アプリ画面) からのみ受け付ける
+ * - データ系 (取り込み・詳細適用・明細適用) は、対象ソースの
  *   ホストで動くコンテンツスクリプトからのみ受け付け、さらに
  *   ワーカー発行ジョブの登録簿 (ジョブ ID + タブ) と照合する
  * - LC_JOB_CHECK はコレクターの再開可否の照合に応える
@@ -1161,8 +1200,15 @@ const DATA_SOURCE_HOSTS = {
   fanza_doujin: ["www.dmm.co.jp"],
   dlsite: ["play.dlsite.com"],
   komiflo: ["store.komiflo.com"],
-  komiflo_item: ["store.komiflo.com"],
   komiflo_receipt: ["auth.komiflo.com"],
+};
+
+// 詳細収集の適用を受け付ける送信元ホスト (作品ソースごと)
+const DETAIL_SOURCE_HOSTS = {
+  fanza_books: ["book.dmm.co.jp"],
+  fanza_doujin: ["www.dmm.co.jp"],
+  dlsite: ["www.dlsite.com"],
+  komiflo: ["store.komiflo.com"],
 };
 
 function contentSenderOk(sender, sourceKey) {
@@ -1183,6 +1229,23 @@ function contentSenderOk(sender, sourceKey) {
 async function dataSenderOk(sender, sourceKey, jobId) {
   if (!contentSenderOk(sender, sourceKey)) return false;
   return jobRegistry.check(sourceKey, jobId, sender.tab.id);
+}
+
+// 詳細適用の受け付け判定: 送信元ホストが作品ソースの詳細ページの
+// ホストであること + 詳細ジョブの登録簿 (ジョブ ID + タブ) の照合
+async function detailSenderOk(sender, sourceKey, jobId) {
+  if (!sender || sender.id !== chrome.runtime.id || !sender.tab) return false;
+  if (!Object.prototype.hasOwnProperty.call(DETAIL_SOURCE_HOSTS, sourceKey)) {
+    return false;
+  }
+  let host = "";
+  try {
+    host = new URL(sender.url || "").host;
+  } catch (e) {
+    return false;
+  }
+  if (!DETAIL_SOURCE_HOSTS[sourceKey].includes(host)) return false;
+  return jobRegistry.check(DETAIL_JOB_SOURCE, jobId, sender.tab.id);
 }
 
 function deny(sendResponse, message) {
@@ -1206,17 +1269,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "LC_PROGRESS") {
-    // Komiflo 作品詳細ジョブの途中経過をジョブステータスへ反映する
+    // 詳細収集ジョブの途中経過をジョブステータスへ反映する
     // (ポップアップが開き直されても進捗が追えるようにするため。
     // ポップアップ自身も LC_PROGRESS を直接受けて表示する)。
     // 送信元は対象ホストのコンテンツスクリプトに限る。
     if (
       jobRunning &&
-      msg.source === "komiflo_item" &&
+      msg.source === DETAIL_JOB_SOURCE &&
       typeof msg.message === "string" &&
-      contentSenderOk(sender, "komiflo_item")
+      sender &&
+      sender.tab
     ) {
-      setJobStatus({ step: "作品詳細", message: msg.message });
+      setJobStatus({ step: "詳細収集", message: msg.message });
     }
     return;
   }
@@ -1247,21 +1311,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === "LC_APPLY_ENRICHMENT") {
-    // 描画済みページのコンテンツスクリプトが集めた詳細 (Komiflo 作品ページ等)
+  if (msg.type === "LC_APPLY_DETAIL") {
+    // 描画済み詳細ページのコンテンツスクリプトが集めた1作品分の詳細
+    // (ブックス / 同人 / DLsite は lib/parse.js の解析結果、Komiflo は
+    // DOM 抽出結果) を、その作品へ適用する
     (async () => {
-      const entries = Array.isArray(msg.entries) ? msg.entries : [];
-      const ok =
-        entries.length > 0 &&
-        entries.every((e) => e && e.source === "komiflo") &&
-        (await dataSenderOk(sender, "komiflo_item", msg.jobId));
-      if (!ok) {
+      const entry = msg.entry;
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        !entry.source ||
+        !entry.work_id ||
+        !(await detailSenderOk(sender, entry.source, msg.jobId))
+      ) {
         deny(sendResponse, "詳細の適用を受け付けられませんでした (送信元またはジョブが確認できません)");
         return;
       }
       const store = await getStore();
-      const result = await store.applyEnrichment(entries, msg.note || "");
-      sendResponse({ ok: true, ...result });
+      const work = await store.getWorkBySourceId(
+        String(entry.source),
+        String(entry.work_id)
+      );
+      if (!work) {
+        sendResponse({ ok: true, applied: 0, missing: 1 });
+        return;
+      }
+      const result = await store.applyEnrichResult(work.key, entry);
+      sendResponse({
+        ok: true,
+        applied: result && result.applied ? 1 : 0,
+        missing: result && result.applied ? 0 : 1,
+      });
     })().catch((e) =>
       sendResponse({ ok: false, message: String((e && e.message) || e) })
     );
@@ -1292,39 +1372,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const store = await getStore();
       const stats = await store.stats();
-      const settings = await enrich.loadSettings(chrome.storage.local);
-      sendResponse({ ok: true, stats, settings });
+      sendResponse({ ok: true, stats });
     })().catch((e) =>
       sendResponse({ ok: false, message: String((e && e.message) || e) })
     );
-    return true;
-  }
-
-  if (msg.type === "LC_ENRICH_RESUME") {
-    (async () => {
-      if (!isExtensionPageSender(sender)) {
-        deny(sendResponse, "送信元が確認できません");
-        return;
-      }
-      const settings = await enrich.loadSettings(chrome.storage.local);
-      settings.suspended = false;
-      settings.suspendReason = "";
-      settings.lastMessage = "手動で再開しました";
-      await enrich.saveSettings(chrome.storage.local, settings);
-      sendResponse({ ok: true });
-      tick();
-    })().catch((e) =>
-      sendResponse({ ok: false, message: String((e && e.message) || e) })
-    );
-    return true;
-  }
-
-  if (msg.type === "LC_ENRICH_RUN_NOW") {
-    if (!isExtensionPageSender(sender)) {
-      deny(sendResponse, "送信元が確認できません");
-      return;
-    }
-    tick().then(() => sendResponse({ ok: true }));
     return true;
   }
 
@@ -1391,9 +1442,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === "LC_RUN_KOMIFLO_ITEMS") {
-    // ポップアップの「Komiflo 作品詳細を収集」。まとめて収集とは別の
-    // 単独ジョブとして、未収集の作品詳細だけを1件ずつ収集する
+  if (msg.type === "LC_RUN_DETAIL_ITEMS") {
+    // ポップアップ / アプリ画面の「詳細収集を開始」。全ソース共通の
+    // ジョブとして、未収集 + 期待項目が欠けた作品を1件ずつ収集する
     (async () => {
       if (!isExtensionPageSender(sender)) {
         deny(sendResponse, "送信元が確認できません");
@@ -1403,8 +1454,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, message: "別の収集が実行中です" });
         return;
       }
-      startKomifloItemsJob();
-      sendResponse({ ok: true, message: "Komiflo 作品詳細の収集を開始しました" });
+      startDetailJob();
+      sendResponse({ ok: true, message: "詳細収集を開始しました" });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
+    return true;
+  }
+
+  if (msg.type === "LC_RUN_DETAIL_ONE") {
+    // アプリの作品詳細の「詳細を再取得」。対象判定を無視して1作品だけ
+    // 強制的に訪問する。他のジョブが実行中なら開始せず、その旨を返す
+    (async () => {
+      if (!isExtensionPageSender(sender)) {
+        deny(sendResponse, "送信元が確認できません");
+        return;
+      }
+      const source = String(msg.source || "");
+      const workId = String(msg.work_id || "");
+      if (!model.SOURCES.includes(source) || !model.isValidWorkId(source, workId)) {
+        sendResponse({ ok: false, message: "対象の作品が指定されていません" });
+        return;
+      }
+      if ((await jobBusy()) || !tryBeginJob()) {
+        sendResponse({
+          ok: false,
+          message: "別の収集が実行中です。終わってから再実行してください",
+        });
+        return;
+      }
+      startDetailOneJob(source, workId);
+      sendResponse({ ok: true, message: "詳細の再取得を開始しました" });
     })().catch((e) =>
       sendResponse({ ok: false, message: String((e && e.message) || e) })
     );

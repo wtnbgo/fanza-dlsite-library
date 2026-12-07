@@ -236,41 +236,59 @@ test("詳細収集キュー: 実効日順・失敗上限・結果適用", async 
     { source: "fanza_books", work_id: "b0000000001", title: "購入日なし", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900", detail_url: "https://book.dmm.co.jp/product/1/b0000000001/" },
   ]);
   // 購入日が無い作品が、実効日 (取り込み日) で先頭に来る
-  const next = await store.nextEnrichWork();
-  assert.equal(next.work_id, "b0000000001");
+  const pending0 = await store.listPendingDetails(500);
+  assert.deepEqual(
+    pending0.map((p) => p.work_id),
+    ["b0000000001", "d_000002", "d_000001"]
+  );
+  // 詳細 URL は検証済み ID から組み立てる (保存済み値の検証込み)
+  assert.equal(
+    pending0[0].detail_url,
+    "https://book.dmm.co.jp/product/1/b0000000001/"
+  );
+  assert.equal(
+    pending0[1].detail_url,
+    "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_000002/"
+  );
 
-  // 失敗を重ねると gave_up になる
-  const key = next.key;
+  // 失敗を重ねると gave_up になり、対象から外れる
+  const key = pending0[0].key;
   for (let i = 0; i < 4; i++) {
     const r = await store.recordEnrichFailure(key, false);
     assert.equal(r.gave_up, false);
   }
   const r5 = await store.recordEnrichFailure(key, false);
   assert.equal(r5.gave_up, true);
-  const afterGiveUp = await store.nextEnrichWork();
-  assert.equal(afterGiveUp.work_id, "d_000002");
+  const pending1 = await store.listPendingDetails(500);
+  assert.deepEqual(
+    pending1.map((p) => p.work_id),
+    ["d_000002", "d_000001"]
+  );
 
-  // 結果適用で enriched_at が付き、キューから外れる
-  await store.applyEnrichResult(afterGiveUp.key, {
+  // 結果適用で enriched_at が付き、対象から外れる
+  await store.applyEnrichResult(pending1[0].key, {
     release_date: "2025-12-01",
     page_count: 120,
     series: "シリーズ",
     meta_tags: ["タグ1", "タグ2"],
   });
-  const done = await store.getWork(afterGiveUp.key);
+  const done = await store.getWork(pending1[0].key);
   assert.ok(done.enriched_at);
   assert.equal(done.release_date, "2025-12-01");
   assert.equal(done.page_count, 120);
   assert.deepEqual(done.meta_tags, ["タグ1", "タグ2"]);
-  const last = await store.nextEnrichWork();
-  assert.equal(last.work_id, "d_000001");
+  const pending2 = await store.listPendingDetails(500);
+  assert.deepEqual(
+    pending2.map((p) => p.work_id),
+    ["d_000001"]
+  );
 
   // 販売停止は即 gave_up
-  await store.recordEnrichFailure(last.key, true);
-  assert.equal(await store.nextEnrichWork(), null);
+  await store.recordEnrichFailure(pending2[0].key, true);
+  assert.deepEqual(await store.listPendingDetails(500), []);
 });
 
-test("詳細収集キュー: 収集済みブックスでも購入日・カテゴリーが欠ければ再対象になる", async () => {
+test("詳細収集キュー: 収集済みブックスでも期待項目が欠ければ再対象になる", async () => {
   const store = newStore();
   await store.importRows([
     { source: "fanza_books", work_id: "b0000000001", title: "A", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900" },
@@ -278,57 +296,78 @@ test("詳細収集キュー: 収集済みブックスでも購入日・カテゴ
     { source: "fanza_books", work_id: "b0000000003", title: "D", creator: "", category: "", purchase_date: "2026-02-02", added_at: "2026-04-01T00:00:00+0900" },
     { source: "fanza_books", work_id: "b0000000002", title: "B", creator: "", category: "アダルトマンガ単行本", purchase_date: "2026-01-01", added_at: "2026-06-01T00:00:00+0900" },
   ]);
+  const pendingIds = async () =>
+    (await store.listPendingDetails(500)).map((p) => p.work_id);
+  assert.deepEqual(await pendingIds(), [
+    "b0000000001",
+    "d_000001",
+    "b0000000003",
+    "b0000000002",
+  ]);
 
-  // A: 購入日もカテゴリーも無いまま収集が成功しても、再対象のままになり、
-  // 試行として数えられる (成功扱いで試行回数が消えない)
-  const a = await store.nextEnrichWork();
-  assert.equal(a.work_id, "b0000000001");
-  await store.applyEnrichResult(a.key, {
+  // A: 期待項目 (購入日・カテゴリー・出版社・レーベル) が無いまま
+  // 収集が成功しても、再対象のままになり、試行として数えられる
+  // (成功扱いで試行回数が消えない)
+  const aKey = model.workKey("fanza_books", "b0000000001");
+  await store.applyEnrichResult(aKey, {
     release_date: "2025-02-03",
     page_count: 167,
     series: "シリーズ",
     meta_tags: ["タグ"],
   });
-  const aWork = await store.getWork(a.key);
+  const aWork = await store.getWork(aKey);
   assert.ok(aWork.enriched_at);
   assert.equal(aWork.purchase_date, null);
   assert.equal((await store.enrichQueueStats()).attempted, 1);
-  const aAgain = await store.nextEnrichWork();
-  assert.equal(aAgain.work_id, "b0000000001");
+  assert.equal((await pendingIds())[0], "b0000000001");
 
-  // A: 購入日とカテゴリーが取れれば完了し、試行回数も消える
-  await store.applyEnrichResult(a.key, {
+  // A: 期待項目が全て取れれば完了し、試行回数も消える
+  await store.applyEnrichResult(aKey, {
     release_date: "2025-02-03",
     purchase_date: "2026-12-04",
     category: "アダルトマンガ単行本",
+    publisher: "出版社A",
+    label: "レーベルA",
   });
-  const aDone = await store.getWork(a.key);
+  const aDone = await store.getWork(aKey);
   assert.equal(aDone.purchase_date, "2026-12-04");
   assert.equal(aDone.category, "アダルトマンガ単行本");
+  assert.equal(aDone.publisher, "出版社A");
+  assert.equal(aDone.label, "レーベルA");
   assert.equal((await store.enrichQueueStats()).attempted, 0);
+  assert.deepEqual(await pendingIds(), ["d_000001", "b0000000003", "b0000000002"]);
 
   // C: 同人は購入日が無くても収集済みなら対象外。カテゴリーも適用されない
-  const c = await store.nextEnrichWork();
-  assert.equal(c.work_id, "d_000001");
-  await store.applyEnrichResult(c.key, {
+  const cKey = model.workKey("fanza_doujin", "d_000001");
+  await store.applyEnrichResult(cKey, {
     release_date: "2026-09-28",
     category: "コミック",
   });
-  const cWork = await store.getWork(c.key);
+  const cWork = await store.getWork(cKey);
   assert.equal(cWork.category, "");
+  assert.deepEqual(await pendingIds(), ["b0000000003", "b0000000002"]);
 
-  // D: 購入日はあるがカテゴリーが欠けているブックスも再対象で、
-  // カテゴリーが埋まれば完了する
-  const d = await store.nextEnrichWork();
-  assert.equal(d.work_id, "b0000000003");
-  await store.applyEnrichResult(d.key, { category: "アダルトマンガ単行本" });
-  assert.equal((await store.getWork(d.key)).category, "アダルトマンガ単行本");
+  // D: 購入日はあるがカテゴリー等が欠けているブックスも再対象で、
+  // 期待項目が埋まれば完了する
+  const dKey = model.workKey("fanza_books", "b0000000003");
+  await store.applyEnrichResult(dKey, {
+    category: "アダルトマンガ単行本",
+    publisher: "出版社D",
+    label: "レーベルD",
+  });
+  assert.equal((await store.getWork(dKey)).category, "アダルトマンガ単行本");
+  assert.deepEqual(await pendingIds(), ["b0000000002"]);
 
-  // B: 購入日・カテゴリーともにあるブックスは、収集済みになれば対象外
-  const b = await store.nextEnrichWork();
-  assert.equal(b.work_id, "b0000000002");
-  await store.applyEnrichResult(b.key, { release_date: "2025-11-14" });
-  assert.equal(await store.nextEnrichWork(), null);
+  // B: 購入日・カテゴリーがあっても出版社・レーベルが欠ければ再対象で、
+  // 埋まれば対象外になる
+  const bKey = model.workKey("fanza_books", "b0000000002");
+  await store.applyEnrichResult(bKey, { release_date: "2025-11-14" });
+  assert.deepEqual(await pendingIds(), ["b0000000002"]);
+  await store.applyEnrichResult(bKey, {
+    publisher: "出版社B",
+    label: "レーベルB",
+  });
+  assert.deepEqual(await pendingIds(), []);
   assert.equal((await store.enrichQueueStats()).unenriched, 0);
 });
 
@@ -337,17 +376,157 @@ test("詳細収集キュー: 再対象のブックスも試行上限で gave_up 
   await store.importRows([
     { source: "fanza_books", work_id: "b0000000009", title: "E", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900" },
   ]);
-  const e = await store.nextEnrichWork();
-  // 購入日が取れないまま成功すると試行1回分として数えられる
-  await store.applyEnrichResult(e.key, { release_date: "2025-01-01" });
+  const eKey = model.workKey("fanza_books", "b0000000009");
+  // 期待項目が取れないまま成功すると試行1回分として数えられる
+  await store.applyEnrichResult(eKey, { release_date: "2025-01-01" });
   assert.equal((await store.enrichQueueStats()).unenriched, 1);
   for (let i = 0; i < 3; i++) {
-    const r = await store.recordEnrichFailure(e.key, false);
+    const r = await store.recordEnrichFailure(eKey, false);
     assert.equal(r.gave_up, false);
   }
-  const r5 = await store.recordEnrichFailure(e.key, false);
+  const r5 = await store.recordEnrichFailure(eKey, false);
   assert.equal(r5.gave_up, true);
-  assert.equal(await store.nextEnrichWork(), null);
+  assert.deepEqual(await store.listPendingDetails(500), []);
+});
+
+test("listPendingDetails: DLsite BJ は URL が組み立てられず null で返る", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "BJ123456", title: "BJ作品", creator: "", category: "book", purchase_date: "2026-01-01" },
+    { source: "dlsite", work_id: "RJ123456", title: "RJ作品", creator: "", category: "book", purchase_date: "2026-02-01" },
+  ]);
+  const pending = await store.listPendingDetails(500);
+  assert.equal(pending.length, 2);
+  const bj = pending.find((p) => p.work_id === "BJ123456");
+  assert.equal(bj.detail_url, null); // ジョブ側でスキップとして数える
+  const rj = pending.find((p) => p.work_id === "RJ123456");
+  assert.equal(
+    rj.detail_url,
+    "https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html"
+  );
+  // 上限
+  assert.equal((await store.listPendingDetails(1)).length, 1);
+});
+
+test("applyEnrichResult: Komiflo は出版社・レーベルが欠ければ試行として数える", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "komiflo", work_id: "1995", title: "K", creator: "", category: "book", purchase_date: "" },
+  ]);
+  const key = model.workKey("komiflo", "1995");
+  // 発売日だけでは完了にならず、試行1回分として残る
+  await store.applyEnrichResult(key, { release_date: "2026-05-08" });
+  assert.equal((await store.enrichQueueStats()).attempted, 1);
+  assert.equal((await store.listPendingDetails(500)).length, 1);
+  // 出版社・レーベルが入れば完了し、試行回数も消える
+  await store.applyEnrichResult(key, { publisher: "出版社", label: "レーベル" });
+  assert.equal((await store.enrichQueueStats()).attempted, 0);
+  assert.deepEqual(await store.listPendingDetails(500), []);
+  const w = await store.getWork(key);
+  assert.equal(w.publisher, "出版社");
+  assert.equal(w.label, "レーベル");
+});
+
+test("repairPublisherLabelFields: extra の値を基本情報へ引き上げる (冪等)", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  const seed = async (source, workId, extra, fields = {}) => {
+    await backend.put("works", {
+      key: model.workKey(source, workId),
+      source,
+      work_id: workId,
+      title: "タイトル " + workId,
+      creator: "",
+      category: "book",
+      purchase_date: null,
+      cover_url: "",
+      detail_url: "",
+      release_date: null,
+      meta_tags: [],
+      extra,
+      enriched_at: null,
+      read_status: "未読",
+      note: "",
+      publisher: "",
+      label: "",
+      ...fields,
+    });
+  };
+  // Komiflo 形式: 出版社名 / レーベル
+  await seed("komiflo", "1", { "出版社名": "社K", "レーベル": "レーベルK", "種類": "単行本" });
+  // ブックス形式: 出版社 / 掲載誌・レーベル
+  await seed("fanza_books", "b1", { "出版社": "社B", "掲載誌・レーベル": "レーベルB" });
+  // 既にフィールドがある場合は上書きしない
+  await seed("komiflo", "2", { "出版社名": "旧い社" }, { publisher: "既存の社" });
+  // extra に値が無い作品は触らない
+  await seed("dlsite", "RJ1", {});
+
+  const r1 = await store.repairPublisherLabelFields();
+  assert.equal(r1.updated, 2);
+  const k1 = await store.getWork(model.workKey("komiflo", "1"));
+  assert.equal(k1.publisher, "社K");
+  assert.equal(k1.label, "レーベルK");
+  // extra は残す (表示側で重複を避ける)
+  assert.equal(k1.extra["出版社名"], "社K");
+  const b1 = await store.getWork(model.workKey("fanza_books", "b1"));
+  assert.equal(b1.publisher, "社B");
+  assert.equal(b1.label, "レーベルB");
+  const k2 = await store.getWork(model.workKey("komiflo", "2"));
+  assert.equal(k2.publisher, "既存の社");
+  assert.equal(k2.label, "");
+  const rj = await store.getWork(model.workKey("dlsite", "RJ1"));
+  assert.equal(rj.publisher, "");
+
+  // 冪等: 2回目は変更なし
+  const r2 = await store.repairPublisherLabelFields();
+  assert.equal(r2.updated, 0);
+});
+
+test("出版社・レーベル: キーワード検索と CSV の往復", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b0000000001",
+      title: "本A",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "2026-01-01",
+      publisher: "ユニーク出版社",
+      label: "ユニークレーベル",
+    },
+    {
+      source: "fanza_books",
+      work_id: "b0000000002",
+      title: "本B",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "2026-01-02",
+    },
+  ]);
+  // キーワード検索は出版社・レーベルにも当たる
+  const byPublisher = await store.listWorks({ q: "ユニーク出版社" }, {});
+  assert.deepEqual(byPublisher.works.map((w) => w.title), ["本A"]);
+  const byLabel = await store.listWorks({ q: "ユニークレーベル" }, {});
+  assert.deepEqual(byLabel.works.map((w) => w.title), ["本A"]);
+  // normaliseRow もフィールドを通す
+  const row = model.normaliseRow({
+    source: "komiflo",
+    work_id: "7",
+    title: "t",
+    publisher: "社",
+    label: "レーベル",
+  });
+  assert.equal(row.publisher, "社");
+  assert.equal(row.label, "レーベル");
+  // CSV の往復で保持される
+  const csv = await store.exportCsv();
+  assert.ok(csv.split("\r\n")[0].endsWith("publisher,label"));
+  const store2 = newStore();
+  await store2.importCsvText(csv);
+  const w = await store2.getWorkBySourceId("fanza_books", "b0000000001");
+  assert.equal(w.publisher, "ユニーク出版社");
+  assert.equal(w.label, "ユニークレーベル");
 });
 
 test("export の往復で件数と本棚が一致する", async (t) => {
@@ -953,11 +1132,13 @@ test("repairKomifloEnrichedMarks: 詳細が空のまま収集済みの Komiflo �
   const plain = await store.getWork(model.workKey("komiflo", "1005"));
   assert.equal(plain.enriched_at, null);
 
-  // 修復された作品は詳細未収集の対象に戻る
+  // 修復された作品は詳細収集の対象に戻る。1002〜1004 は収集済みの
+  // まま (修復対象外) だが、出版社・レーベルが欠けているため
+  // 統一詳細収集の対象には入る
   const pending = await store.listKomifloPendingDetails(60);
   assert.deepEqual(
     pending.map((p) => p.work_id).sort(),
-    ["1001", "1005"]
+    ["1001", "1002", "1003", "1004", "1005"]
   );
 
   // 冪等: 2回目は変更なし

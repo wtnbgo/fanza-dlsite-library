@@ -113,13 +113,27 @@ test("detailUrlFor: ブックスの検証に落ちる URL は null", () => {
   );
 });
 
-test("detailUrlFor: komiflo と未知ソースは null", () => {
-  assert.equal(detailUrlFor({ source: "komiflo", work_id: "1995" }), null);
+test("detailUrlFor: komiflo は work_id から組み立て、未知ソースは null", () => {
+  assert.equal(
+    detailUrlFor({ source: "komiflo", work_id: "1995" }),
+    "https://store.komiflo.com/item/1995"
+  );
+  // 保存済み detail_url があっても使わない
+  assert.equal(
+    detailUrlFor({
+      source: "komiflo",
+      work_id: "1995",
+      detail_url: "https://evil.example/item/1995",
+    }),
+    "https://store.komiflo.com/item/1995"
+  );
+  // 数字以外の ID は検証で弾く
+  assert.equal(detailUrlFor({ source: "komiflo", work_id: "item/1995" }), null);
   assert.equal(detailUrlFor({ source: "other", work_id: "1" }), null);
   assert.equal(detailUrlFor(null), null);
 });
 
-/* ---- 監査 B3: 停止条件・日次カウンタ ---- */
+/* ---- 監査 B3: 停止条件 / 到着判定 ---- */
 
 const enrich = require("../../extension/lib/enrich.js");
 
@@ -159,17 +173,74 @@ test("isAgeCheckUrl: DMM の /age_check/ だけを対象にする", () => {
   assert.equal(enrich.isAgeCheckUrl("not a url"), false);
 });
 
-test("rollDay: 日付が変わると doneToday と requestsToday がリセットされる", () => {
-  const s = {
-    ...enrich.defaultSettings(),
-    day: "2000-01-01",
-    doneToday: 42,
-    requestsToday: 99,
-  };
-  const rolled = enrich.rollDay(s);
-  assert.equal(rolled.doneToday, 0);
-  assert.equal(rolled.requestsToday, 0);
-  const same = enrich.rollDay(rolled);
-  assert.equal(same.requestsToday, 0);
-  assert.equal(enrich.defaultSettings().requestsToday, 0);
+test("detailUrlMatches: ソースごとの作品ページ到着判定", () => {
+  // ブックス: 数字の商品 ID は問わず、コードが一致すればよい
+  assert.equal(
+    enrich.detailUrlMatches(
+      "fanza_books",
+      "b915awnmg03127",
+      "https://book.dmm.co.jp/product/5967289/b915awnmg03127/"
+    ),
+    true
+  );
+  assert.equal(
+    enrich.detailUrlMatches(
+      "fanza_books",
+      "b915awnmg03127",
+      "https://book.dmm.co.jp/product/5967289/other999/"
+    ),
+    false
+  );
+  // 同人: cid がパス内にある
+  assert.equal(
+    enrich.detailUrlMatches(
+      "fanza_doujin",
+      "d_123456",
+      "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/"
+    ),
+    true
+  );
+  assert.equal(
+    enrich.detailUrlMatches(
+      "fanza_doujin",
+      "d_123456",
+      "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_999999/"
+    ),
+    false
+  );
+  // DLsite: product_id のパスで終わる
+  assert.equal(
+    enrich.detailUrlMatches(
+      "dlsite",
+      "RJ123456",
+      "https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html"
+    ),
+    true
+  );
+  assert.equal(
+    enrich.detailUrlMatches(
+      "dlsite",
+      "RJ123456",
+      "https://www.dlsite.com/maniax/work/=/product_id/RJ999999.html"
+    ),
+    false
+  );
+  // Komiflo: /item/{id} (末尾スラッシュ許容)
+  assert.equal(
+    enrich.detailUrlMatches("komiflo", "1995", "https://store.komiflo.com/item/1995"),
+    true
+  );
+  assert.equal(
+    enrich.detailUrlMatches("komiflo", "1995", "https://store.komiflo.com/item/1995/"),
+    true
+  );
+  assert.equal(
+    enrich.detailUrlMatches("komiflo", "1995", "https://store.komiflo.com/item/1996"),
+    false
+  );
+  assert.equal(enrich.detailUrlMatches("komiflo", "1995", "not a url"), false);
+  assert.equal(
+    enrich.detailUrlMatches("other", "1", "https://example.com/item/1"),
+    false
+  );
 });

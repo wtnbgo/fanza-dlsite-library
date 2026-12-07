@@ -8,7 +8,6 @@
  * スクリプトとして解釈させない。
  */
 const model = self.__lcModel;
-const enrichLib = self.__lcEnrich;
 const store = self.__lcStore.createStore(self.__lcIdbBackend.createIdbBackend());
 
 const PREFS_KEY = "lcUiPrefs";
@@ -436,12 +435,19 @@ async function openDetail(key) {
     kv("購入日", work.purchase_date),
     kv("発売日", work.release_date),
     kv("シリーズ", work.series),
+    kv("出版社", work.publisher),
+    kv("レーベル", work.label),
     kv("ページ数", work.page_count),
-    // ソース固有項目 (Komiflo の出版社名・レーベル・種類 等)。
-    // 「ページ数」は専用項目で表示済みなので除く
+    // ソース固有項目 (Komiflo の種類・ファイル形式 等)。
+    // 専用項目で表示済みのキー (ページ数・出版社・レーベル系) は除く
     ...(work.extra
       ? Object.entries(work.extra)
-          .filter(([k, v]) => k !== "ページ数" && v != null && v !== "")
+          .filter(
+            ([k, v]) =>
+              !["ページ数", "出版社名", "出版社", "レーベル", "掲載誌・レーベル"].includes(k) &&
+              v != null &&
+              v !== ""
+          )
           .map(([k, v]) => kv(k, v))
       : []),
     kv("既読状態", work.read_status),
@@ -454,6 +460,39 @@ async function openDetail(key) {
   );
   root.appendChild(info);
   if (readBtn) root.appendChild(el("p", null, readBtn));
+
+  // この作品だけの詳細再取得 (対象判定を無視して強制実行)。
+  // ワーカーがタブを作品ページへ遷移させて収集し、終わったら
+  // lcJobStatus の変化でこの詳細表示を描き直す
+  const recollectBtn = el(
+    "button",
+    { class: "btn sub", type: "button" },
+    "詳細を再取得"
+  );
+  recollectBtn.addEventListener("click", async () => {
+    recollectBtn.disabled = true;
+    let resp = null;
+    try {
+      resp = await chrome.runtime.sendMessage({
+        type: "LC_RUN_DETAIL_ONE",
+        source: work.source,
+        work_id: work.work_id,
+      });
+    } catch (e) {
+      /* 応答が無い場合は下で汎用メッセージを出す */
+    }
+    if (!resp || !resp.ok) {
+      flash(
+        (resp && resp.message) || "詳細の再取得を開始できませんでした",
+        true
+      );
+      recollectBtn.disabled = false;
+      return;
+    }
+    flash("詳細の再取得を開始しました。終わるまでお待ちください");
+    watchDetailJobDone(work.key);
+  });
+  root.appendChild(el("p", null, recollectBtn));
 
   root.appendChild(el("h2", null, "編集"));
   root.appendChild(buildEditForm(work));
@@ -488,6 +527,8 @@ function buildEditForm(work) {
 
   form.appendChild(textField(form, "自分のタグ (カンマ区切り)", "user_tags", (work.user_tags || []).join(", ")));
   form.appendChild(textField(form, "シリーズ", "series", work.series));
+  form.appendChild(textField(form, "出版社", "publisher", work.publisher));
+  form.appendChild(textField(form, "レーベル", "label", work.label));
   form.appendChild(textField(form, "発売日 (YYYY-MM-DD)", "release_date", work.release_date));
   form.appendChild(textField(form, "ページ数", "page_count", work.page_count));
   form.appendChild(textField(form, "公式タグ (カンマ区切り)", "meta_tags", (work.meta_tags || []).join(", ")));
@@ -504,8 +545,8 @@ function buildEditForm(work) {
     const fields = {};
     for (const name of [
       "title", "creator", "category", "purchase_date", "cover_url",
-      "detail_url", "read_status", "note", "series", "release_date",
-      "page_count",
+      "detail_url", "read_status", "note", "series", "publisher", "label",
+      "release_date", "page_count",
     ]) {
       fields[name] = fd.get(name);
     }
@@ -525,6 +566,22 @@ function buildEditForm(work) {
 
 function closeDetail() {
   $("detail-overlay").hidden = true;
+}
+
+// 詳細再取得ジョブの完了を lcJobStatus の変化で待ち、詳細表示を
+// 描き直す (モーダルを閉じていたら描き直しはしない)
+function watchDetailJobDone(key) {
+  const listener = (changes, area) => {
+    if (area !== "local" || !changes.lcJobStatus) return;
+    const st = changes.lcJobStatus.newValue;
+    if (!st || st.running) return;
+    chrome.storage.onChanged.removeListener(listener);
+    flash(st.message || "詳細の再取得が終わりました");
+    if (!$("detail-overlay").hidden) openDetail(key);
+    if (state.tab === "list") renderList();
+    refreshHeaderStats();
+  };
+  chrome.storage.onChanged.addListener(listener);
 }
 
 /* ---- 本棚 ---- */
@@ -893,85 +950,43 @@ async function renderData() {
 async function renderEnrichPanel() {
   const root = $("enrich-panel");
   root.innerHTML = "";
-  const settings = await enrichLib.loadSettings(chrome.storage.local);
   const queue = await store.enrichQueueStats();
 
   const box = el("div", { class: "enrich-box" });
   box.appendChild(
     el("div", null,
-      "未収集 " + queue.unenriched + " 件 / 本日 " + settings.doneToday +
-      " 件収集 (上限 " + settings.dailyMax + " 件) / 対象外 (販売停止等) " +
-      queue.gave_up + " 件")
+      "未収集 " + queue.unenriched + " 件 / 試行済み " + queue.attempted +
+      " 件 / 対象外 (販売停止等) " + queue.gave_up + " 件")
   );
   box.appendChild(
     el("div", { class: "note" },
-      "Komiflo は自動収集の対象外です (詳細ページが SPA + bot 保護のため)。" +
-      "作品ページを開いてポップアップの「詳細を収集」で取り込みます。" +
-      "未収集の件数には Komiflo 分も含まれます。")
-  );
-  if (settings.suspended) {
-    box.appendChild(
-      el("div", null,
-        el("strong", null, "中断中: "),
-        (settings.suspendReason || "") + " (" + (settings.suspendedAt || "") + ")")
-    );
-  }
-  if (settings.lastMessage) {
-    box.appendChild(el("div", { class: "note" }, "最終メッセージ: " + settings.lastMessage));
-  }
-
-  const enabledCb = el("input", { type: "checkbox" });
-  enabledCb.checked = !!settings.enabled;
-  const maxInput = el("input", {
-    type: "text",
-    value: String(settings.dailyMax),
-    size: "5",
-  });
-  box.appendChild(
-    el("p", null,
-      el("label", null, enabledCb, " 自動収集を有効にする"),
-      " 1日の上限 ",
-      maxInput,
-      " 件 ",
-      el("button", {
-        class: "btn sub",
-        onclick: async () => {
-          const s = await enrichLib.loadSettings(chrome.storage.local);
-          s.enabled = enabledCb.checked;
-          const max = parseInt(maxInput.value, 10);
-          if (!Number.isNaN(max) && max > 0) s.dailyMax = max;
-          await enrichLib.saveSettings(chrome.storage.local, s);
-          flash("詳細収集の設定を保存しました");
-          renderEnrichPanel();
-        },
-      }, "設定を保存")
-    )
+      "詳細収集は全ソース共通で、拡張機能が1つのタブを作品ページへ" +
+      "順に遷移させ、描画済みページから収集します。未収集の作品に" +
+      "加えて、出版社・レーベルなどの項目が欠けた収集済みの作品も" +
+      "対象になります。放置して動かす前提で、終わるまで時間が" +
+      "かかります。1作品だけなら作品詳細の「詳細を再取得」を" +
+      "使ってください。")
   );
 
   const buttons = el("p", null);
   buttons.appendChild(
     el("button", {
-      class: "btn sub",
+      class: "btn",
       onclick: async () => {
-        await chrome.runtime.sendMessage({ type: "LC_ENRICH_RUN_NOW" });
-        flash("詳細収集を1件実行しました (結果はこの欄の最終メッセージに出ます)");
-        setTimeout(renderEnrichPanel, 1500);
+        let resp = null;
+        try {
+          resp = await chrome.runtime.sendMessage({ type: "LC_RUN_DETAIL_ITEMS" });
+        } catch (e) {
+          /* 応答が無い場合は下で汎用メッセージを出す */
+        }
+        if (resp && resp.ok) {
+          flash("詳細収集を開始しました (進捗はポップアップで確認できます)");
+        } else {
+          flash((resp && resp.message) || "詳細収集を開始できませんでした", true);
+        }
       },
-    }, "今すぐ1件収集する")
+    }, "詳細収集を開始")
   );
-  if (settings.suspended) {
-    buttons.appendChild(document.createTextNode(" "));
-    buttons.appendChild(
-      el("button", {
-        class: "btn",
-        onclick: async () => {
-          await chrome.runtime.sendMessage({ type: "LC_ENRICH_RESUME" });
-          flash("詳細収集を再開しました");
-          setTimeout(renderEnrichPanel, 800);
-        },
-      }, "収集を再開する")
-    );
-  }
   box.appendChild(buttons);
   root.appendChild(box);
 }

@@ -11,8 +11,8 @@
  *   完全一致・重複時は最も古い日付・一致しない明細/作品の扱い)
  * - 実データ (data/komiflo_mycontents.csv、git 管理外) の取り込み:
  *   24件が入り、購入明細の日付マップを適用すると 7件に購入日が付く
- * - Komiflo 作品がバックグラウンド詳細収集キューから除外されること
- * - 作品ページ収集の適用 (extra / 表紙 / 拡張メタ)
+ * - Komiflo 作品も統一詳細収集 (listPendingDetails) の対象になること
+ * - 作品ページ収集の適用 (出版社・レーベル / extra / 表紙 / 拡張メタ)
  *
  * 実行 (リポジトリのルートから):
  *   node --test tests/extension/test_komiflo.js
@@ -323,7 +323,7 @@ test("実データ CSV: 24件 import → 明細適用で 7件に購入日", asyn
   assert.equal(again.matched, 7);
 });
 
-test("Komiflo はバックグラウンド詳細収集キューの対象外", async (t) => {
+test("Komiflo も統一詳細収集 (listPendingDetails) の対象になる", async (t) => {
   if (!fs.existsSync(KOMIFLO_CSV)) {
     t.skip("実データがありません: data/komiflo_mycontents.csv");
     return;
@@ -340,16 +340,24 @@ test("Komiflo はバックグラウンド詳細収集キューの対象外", asy
       purchase_date: "2020-01-01",
     },
   ]);
-  // komiflo 24件は全て未収集だが、キューに出るのは dlsite だけ
-  const next = await store.nextEnrichWork();
-  assert.equal(next.source, "dlsite");
-  await store.recordEnrichFailure(next.key, true);
-  assert.equal(await store.nextEnrichWork(), null);
+  // komiflo 24件 + dlsite 1件が全て未収集で対象になる
+  const pending = await store.listPendingDetails(500);
+  assert.equal(pending.length, 25);
+  const komifloPending = pending.filter((p) => p.source === "komiflo");
+  assert.equal(komifloPending.length, 24);
+  // 詳細 URL は保存済み値ではなく検証済み ID から組み立てる
+  assert.ok(
+    komifloPending.every(
+      (p) =>
+        p.detail_url ===
+        "https://store.komiflo.com/item/" + p.work_id
+    )
+  );
   const qs = await store.enrichQueueStats();
-  assert.equal(qs.unenriched, 25); // 未収集の総数には komiflo も含まれる
+  assert.equal(qs.unenriched, 25);
 });
 
-test("作品ページ収集の適用: extra・表紙・発売日・タグが入る", async () => {
+test("作品ページ収集の適用: 出版社・レーベルは基本情報フィールドへ、残りは extra へ", async () => {
   const store = newStore();
   await store.importRows([
     {
@@ -362,45 +370,46 @@ test("作品ページ収集の適用: extra・表紙・発売日・タグが入�
       detail_url: "https://store.komiflo.com/item/1995",
     },
   ]);
-  const result = await store.applyEnrichment(
-    [
-      {
-        source: "komiflo",
-        work_id: "1995",
-        release_date: "2026-05-08",
-        cover_url:
-          "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg",
-        extra: {
-          "ページ数": "450",
-          "出版社名": "出版社",
-          "レーベル": "レーベル名",
-          "種類": "単行本",
-          "ファイル形式": "PDF",
-        },
-        meta_tags: ["タグ1", "タグ2"],
-      },
-    ],
-    "テスト"
-  );
-  assert.deepEqual(result, { applied: 1, missing: 0 });
+  // コンテンツスクリプトの抽出結果 (applyEnrichResult 経由で適用する)
+  const key = model.workKey("komiflo", "1995");
+  const result = await store.applyEnrichResult(key, {
+    source: "komiflo",
+    work_id: "1995",
+    release_date: "2026-05-08",
+    cover_url:
+      "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg",
+    publisher: "出版社",
+    label: "レーベル名",
+    extra: {
+      "ページ数": "450",
+      "種類": "単行本",
+      "ファイル形式": "PDF",
+    },
+    meta_tags: ["タグ1", "タグ2"],
+  });
+  assert.deepEqual(result, { applied: true });
   const w = await store.getWorkBySourceId("komiflo", "1995");
   assert.equal(w.release_date, "2026-05-08");
   assert.equal(w.page_count, 450); // extra の「ページ数」から
-  assert.equal(w.extra["出版社名"], "出版社");
-  assert.equal(w.extra["レーベル"], "レーベル名");
+  assert.equal(w.publisher, "出版社");
+  assert.equal(w.label, "レーベル名");
   assert.equal(w.extra["種類"], "単行本");
+  assert.equal(w.extra["ファイル形式"], "PDF");
   assert.equal(
     w.cover_url,
     "https://t.komiflo.com/images/414_mobile_medium_2x/contents/ab12cd.jpg"
   );
   assert.deepEqual(w.meta_tags, ["タグ1", "タグ2"]);
   assert.ok(w.enriched_at);
-  // export の往復でも extra が保持される
+  // 出版社・レーベルまで揃ったので詳細収集の対象から外れる
+  assert.deepEqual(await store.listKomifloPendingDetails(60), []);
+  // export の往復でもフィールドが保持される
   const exported = JSON.parse(await store.exportJson());
-  assert.equal(exported.works[0].extra["出版社名"], "出版社");
+  assert.equal(exported.works[0].publisher, "出版社");
+  assert.equal(exported.works[0].label, "レーベル名");
 });
 
-test("listKomifloPendingDetails: 未収集の komiflo 作品だけを上限つきで返す", async () => {
+test("listKomifloPendingDetails: 未収集・項目不足の komiflo 作品を上限つきで返す", async () => {
   const store = newStore();
   await store.importRows([
     {
@@ -438,12 +447,21 @@ test("listKomifloPendingDetails: 未収集の komiflo 作品だけを上限つ�
       detail_url: "https://www.dlsite.com/example",
     },
   ]);
+  // 作品 3 は出版社・レーベルまで揃えて初めて対象外になる
   await store.applyEnrichment(
-    [{ source: "komiflo", work_id: "3", release_date: "2026-01-02" }],
+    [
+      {
+        source: "komiflo",
+        work_id: "3",
+        release_date: "2026-01-02",
+        publisher: "出版社",
+        label: "レーベル",
+      },
+    ],
     "テスト"
   );
   const all = await store.listKomifloPendingDetails(60);
-  // 収集済み・他ソースは対象外。詳細 URL は保存済み値ではなく
+  // 収集完了・他ソースは対象外。詳細 URL は保存済み値ではなく
   // 検証済み ID から組み立てるため、保存済み URL が無い作品も対象になる。
   // 並びは実効日の新しい順
   assert.deepEqual(

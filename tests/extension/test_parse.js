@@ -62,6 +62,22 @@ test("books b915awnmg03127", (t) => {
   assert.ok(!("purchase_date" in result));
   // カテゴリーはブックスの種別として取れる
   assert.equal(result.category, "アダルトマンガ単行本");
+  // 出版社・掲載誌レーベルは基本情報フィールドとして取れる
+  assert.equal(result.publisher, "ワニマガジン社");
+  assert.equal(result.label, "WANIMAGAZINE COMICS SPECIAL");
+});
+
+test("books: 出版社と掲載誌・レーベルを publisher / label として返す", () => {
+  const html =
+    "<html><body><dl>" +
+    "<dt>出版社</dt><dd>テスト出版</dd>" +
+    "<dt>掲載誌・レーベル</dt><dd>テストレーベル</dd>" +
+    "<dt>ページ数</dt><dd>10ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2025/01/01 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseBooks(html);
+  assert.equal(result.publisher, "テスト出版");
+  assert.equal(result.label, "テストレーベル");
 });
 
 /* ---- ブックス: ログイン済みページの購入日とカテゴリー ---- */
@@ -142,6 +158,9 @@ test("books b104atint02405 (Python 版と一致すること)", (t) => {
   assert.equal(result.series, "ちびっ娘ハーレムnワンルーム");
   assert.equal(result.meta_tags.length, 10);
   assert.deepEqual(result.meta_tags.slice(0, 3), ["美少女", "フェラ", "中出し"]);
+  // 出版社はあるが掲載誌・レーベルの項目が無い作品では label は含まれない
+  assert.equal(result.publisher, "ティーアイネット");
+  assert.ok(!("label" in result));
 });
 
 test("dlsite RJ316880", (t) => {

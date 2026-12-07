@@ -29,13 +29,17 @@
     typeof module !== "undefined" && module.exports
       ? require("./komiflo.js")
       : root.__lcKomiflo;
-  const api = factory(model, komiflo);
+  const enrichDep =
+    typeof module !== "undefined" && module.exports
+      ? require("./enrich.js")
+      : root.__lcEnrich;
+  const api = factory(model, komiflo, enrichDep);
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
     root.__lcStore = api;
   }
-})(typeof self !== "undefined" ? self : this, function (model, komiflo) {
+})(typeof self !== "undefined" ? self : this, function (model, komiflo, enrichDep) {
   const MAX_ATTEMPTS = 5;
   const EXPORT_FORMAT = "fanza-dlsite-library/1";
   // 適用系ペイロードの件数上限 (監査 F7)
@@ -77,6 +81,8 @@
     if (nonEmptyString(row.title)) rec.title = row.title;
     if (nonEmptyString(row.creator)) rec.creator = row.creator;
     if (nonEmptyString(row.category)) rec.category = row.category;
+    if (nonEmptyString(row.publisher)) rec.publisher = row.publisher;
+    if (nonEmptyString(row.label)) rec.label = row.label;
     if (row.purchase_date != null) rec.purchase_date = row.purchase_date;
     if (nonEmptyString(row.cover_url)) rec.cover_url = row.cover_url;
     if (nonEmptyString(row.detail_url)) rec.detail_url = row.detail_url;
@@ -301,6 +307,8 @@
             title: row.title,
             creator: row.creator,
             category: row.category,
+            publisher: row.publisher || "",
+            label: row.label || "",
             purchase_date: row.purchase_date,
             cover_url: row.cover_url,
             detail_url: row.detail_url,
@@ -381,6 +389,52 @@
         const noExtra = !w.extra || Object.keys(w.extra).length === 0;
         if (noRelease && noTags && noExtra) {
           await backend.put("works", { ...w, enriched_at: null });
+          updated += 1;
+        }
+      }
+      return { scanned: works.length, updated };
+    }
+
+    /*
+     * 出版社・レーベルの基本情報フィールドへの昇格修復 (一回きり・冪等)。
+     * 旧形式では Komiflo / ブックスの出版社とレーベルは extra の
+     * 「出版社名」「出版社」「レーベル」「掲載誌・レーベル」に保持されて
+     * いた。基本情報フィールド (publisher / label) が空で、extra に
+     * 対応する値がある行は、その値をフィールドへ引き上げる (extra 側は
+     * 互換のため残す。画面表示では二重に出さない)。フィールドに既に
+     * 値がある行には触らない。
+     * 戻り値: { scanned, updated }
+     */
+    const PUBLISHER_EXTRA_KEYS = ["出版社名", "出版社"];
+    const LABEL_EXTRA_KEYS = ["レーベル", "掲載誌・レーベル"];
+
+    async function repairPublisherLabelFields() {
+      const works = await allWorks();
+      let updated = 0;
+      for (const w of works) {
+        const extra = w.extra || {};
+        const rec = { ...w };
+        let changed = false;
+        if (!rec.publisher) {
+          for (const k of PUBLISHER_EXTRA_KEYS) {
+            if (nonEmptyString(extra[k])) {
+              rec.publisher = String(extra[k]);
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (!rec.label) {
+          for (const k of LABEL_EXTRA_KEYS) {
+            if (nonEmptyString(extra[k])) {
+              rec.label = String(extra[k]);
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          await backend.put("works", rec);
           updated += 1;
         }
       }
@@ -471,6 +525,8 @@
           title: w.title,
           creator: w.creator,
           category: w.category,
+          publisher: w.publisher || "",
+          label: w.label || "",
           purchase_date: w.purchase_date,
           cover_url: w.cover_url,
           detail_url: w.detail_url,
@@ -507,12 +563,16 @@
         "series",
         "release_date",
         "meta_tags",
+        "publisher",
+        "label",
       ]);
       const records = works.map((w) =>
         model.CANONICAL_COLUMNS.map((c) => w[c] || "").concat([
           w.series || "",
           w.release_date || "",
           (w.meta_tags || []).join("|"),
+          w.publisher || "",
+          w.label || "",
         ])
       );
       return model.buildCsv(header, records);
@@ -679,6 +739,8 @@
       if (has("title")) rec.title = String(fields.title);
       if (has("creator")) rec.creator = String(fields.creator);
       if (has("category")) rec.category = String(fields.category);
+      if (has("publisher")) rec.publisher = String(fields.publisher);
+      if (has("label")) rec.label = String(fields.label);
       if (has("purchase_date")) {
         rec.purchase_date = String(fields.purchase_date || "") || null;
       }
@@ -774,6 +836,8 @@
         "title",
         "creator",
         "category",
+        "publisher",
+        "label",
         "purchase_date",
         "cover_url",
         "detail_url",
@@ -856,6 +920,8 @@
           tooLong(entry.release_date) ||
           tooLong(entry.purchase_date) ||
           tooLong(entry.category) ||
+          tooLong(entry.publisher) ||
+          tooLong(entry.label) ||
           tooLong(entry.cover_url) ||
           (entry.extra &&
             typeof entry.extra === "object" &&
@@ -884,6 +950,9 @@
         if (work.source === "fanza_books" && entry.category) {
           rec.category = String(entry.category);
         }
+        // 出版社・レーベルは基本情報フィールドとして適用する
+        if (entry.publisher) rec.publisher = String(entry.publisher);
+        if (entry.label) rec.label = String(entry.label);
         if (entry.cover_url) {
           const u = model.sanitiseCoverUrl(String(entry.cover_url));
           if (u) rec.cover_url = u;
@@ -920,31 +989,45 @@
       return { applied, missing };
     }
 
-    /* ---- 詳細収集 (公開ページ) のキュー管理 ---- */
+    /* ---- 詳細収集 (タブ順次遷移方式) の対象管理 ---- */
 
-    // 次に収集する未収集作品。順序は実効日 (購入日 ?? 取り込み日) の新しい順。
-    // Komiflo は詳細ページが SPA + bot 保護でバックグラウンド fetch では
-    // 読めないため、このキューの対象外 (作品ページを開いたときの
-    // コンテンツスクリプトが詳細収集を担う)。
-    // ブックスは購入日とカテゴリーが詳細ページでしか取れないため、
-    // 収集済み (enriched_at あり) でもどちらかが欠けていれば再収集の
-    // 対象にする (試行上限で打ち切るのは他の失敗と同じ)。
-    async function nextEnrichWork() {
-      const works = await allWorks();
-      const attempts = await backend.getAll("enrich_attempts");
-      const gaveUp = new Set(
-        attempts.filter((a) => a.gave_up).map((a) => a.work_key)
-      );
-      const pending = works.filter((w) => {
-        if (w.source === "komiflo" || gaveUp.has(w.key)) return false;
-        if (!w.enriched_at) return true;
-        return (
-          w.source === "fanza_books" && (!w.purchase_date || !w.category)
-        );
-      });
-      if (!pending.length) return null;
-      const sorted = model.sortWorks(pending, "purchase_date", "desc");
-      return sorted[0];
+    /*
+     * ソースごとに「詳細ページで取れるはずの基本項目」のうち、欠けて
+     * いれば収集済みでも再訪問の対象にする項目。
+     * - ブックス: 購入日・カテゴリー・出版社・レーベルは詳細ページで
+     *   しか取れない (目録では空)
+     * - Komiflo: 出版社・レーベルは作品ページでしか取れない
+     * 同人・DLsite は対象項目なし (enriched_at が付けば完了)。
+     */
+    const DETAIL_EXPECTED_FIELDS = {
+      fanza_books: ["purchase_date", "category", "publisher", "label"],
+      komiflo: ["publisher", "label"],
+    };
+
+    function missingDetailFields(work) {
+      const fields = DETAIL_EXPECTED_FIELDS[work.source] || [];
+      return fields.filter((f) => !work[f]);
+    }
+
+    // 詳細収集の対象かどうか。gaveUp した作品 (試行上限) は対象外。
+    function isDetailPending(work, gaveUpKeys) {
+      if (!work) return false;
+      if (gaveUpKeys && gaveUpKeys.has(work.key)) return false;
+      if (!work.enriched_at) return true;
+      return missingDetailFields(work).length > 0;
+    }
+
+    // 詳細ページ URL は保存済み detail_url をそのまま使わず、検証済みの
+    // work_id から組み立てる (lib/enrich.js)。組み立てられない作品
+    // (DLsite の BJ 等) は null になり、ジョブ側でスキップとして数える。
+    function detailUrlForWork(work) {
+      if (enrichDep && typeof enrichDep.detailUrlFor === "function") {
+        return enrichDep.detailUrlFor(work);
+      }
+      if (work.source === "komiflo" && komiflo) {
+        return komiflo.detailUrlFor(work.work_id);
+      }
+      return null;
     }
 
     async function recordEnrichFailure(workKey, giveUpNow = false) {
@@ -960,9 +1043,18 @@
       return { attempts, gave_up: !!gaveUp };
     }
 
+    /*
+     * 作品ページ訪問1件分の収集結果を適用する (全ソース共通)。
+     * parsed は lib/parse.js の結果、または Komiflo の DOM 抽出結果で、
+     * 取れた項目だけが入っている (空の項目では既存値を消さない)。
+     * 適用後もソース別の期待項目が欠けている作品は「訪問は完了したが
+     * 未充足」として試行を1回数え、上限で打ち切れるようにする
+     * (販売停止等で永遠に埋まらない作品が毎回対象に残らないため)。
+     * 期待項目が揃えば試行記録を消す。
+     */
     async function applyEnrichResult(workKey, parsed) {
       const work = await backend.get("works", workKey);
-      if (!work) return;
+      if (!work) return { applied: false };
       const rec = { ...work };
       if (parsed.series != null) rec.series = parsed.series;
       if (parsed.release_date != null) rec.release_date = parsed.release_date;
@@ -972,23 +1064,41 @@
       if (rec.source === "fanza_books" && parsed.category) {
         rec.category = parsed.category;
       }
-      if (parsed.page_count != null) rec.page_count = parsed.page_count;
+      // 出版社・レーベルは基本情報フィールドとして適用する
+      if (parsed.publisher) rec.publisher = String(parsed.publisher);
+      if (parsed.label) rec.label = String(parsed.label);
+      // extra (Komiflo の種類・ファイル形式 等) はマージする
+      if (parsed.extra && typeof parsed.extra === "object") {
+        rec.extra = { ...(rec.extra || {}) };
+        for (const [k, v] of Object.entries(parsed.extra)) {
+          if (v != null && v !== "") rec.extra[String(k)] = String(v);
+        }
+      }
+      let pageCount = parsed.page_count;
+      if (
+        (pageCount == null || pageCount === "") &&
+        parsed.extra &&
+        typeof parsed.extra === "object"
+      ) {
+        pageCount = parsed.extra["ページ数"];
+      }
+      const pc = model.parsePageCount(pageCount);
+      if (pc != null) rec.page_count = pc;
+      if (parsed.cover_url) {
+        const u = model.sanitiseCoverUrl(String(parsed.cover_url));
+        if (u) rec.cover_url = u;
+      }
       rec.enriched_at = model.nowIso();
       if (parsed.meta_tags && parsed.meta_tags.length) {
         rec.meta_tags = dedupe(parsed.meta_tags);
       }
       await backend.put("works", rec);
-      if (
-        rec.source === "fanza_books" &&
-        (!rec.purchase_date || !rec.category)
-      ) {
-        // 購入日・カテゴリーが埋まらないブックス作品は再収集対象のままに
-        // なるため、成功扱いで試行回数を消さず、失敗と同様に数えて
-        // 上限で打ち切れるようにする
+      if (missingDetailFields(rec).length > 0) {
         await recordEnrichFailure(workKey, false);
       } else {
         await backend.delete("enrich_attempts", workKey);
       }
+      return { applied: true };
     }
 
     /*
@@ -1029,41 +1139,58 @@
     }
 
     /*
-     * Komiflo の詳細未収集の作品一覧 (作品ページ収集ジョブ用)。
-     * Komiflo の詳細はバックグラウンド fetch では取れないため、
-     * ワーカーがタブで作品ページを順に開き、描画済みページ上の
-     * コンテンツスクリプト (content/komiflo.js) が収集する。
-     * その対象を
-     * 実効日 (購入日 ?? 取り込み日) の新しい順に最大 limit 件返す。
-     * 開く URL は保存済み detail_url をそのまま使わず、検証済みの
-     * 数値 ID から組み立てる (監査 F3)。
+     * 詳細収集ジョブの対象一覧 (全ソース共通)。
+     * 未収集の作品に加え、収集済みでもソース別の期待項目
+     * (ブックスの購入日・カテゴリー・出版社・レーベル、Komiflo の
+     * 出版社・レーベル) が欠けている作品も対象にする (新項目の追加
+     * 時に既存の収集済み作品へ行き渡らせるため)。試行上限に達した
+     * 作品は対象から外す。順序は実効日 (購入日 ?? 取り込み日) の
+     * 新しい順。開く URL は保存済み detail_url をそのまま使わず、
+     * 検証済みの work_id から組み立てる (監査 F3)。組み立てられない
+     * 作品は detail_url が null になり、ジョブ側でスキップとして数える。
      */
-    async function listKomifloPendingDetails(limit = 60) {
+    async function listPendingDetails(limit = 500) {
       const works = await allWorks();
-      const pending = works.filter(
-        (w) =>
-          w.source === "komiflo" &&
-          !w.enriched_at &&
-          model.isValidWorkId("komiflo", w.work_id)
+      const attempts = await backend.getAll("enrich_attempts");
+      const gaveUp = new Set(
+        attempts.filter((a) => a.gave_up).map((a) => a.work_key)
       );
+      const pending = works.filter((w) => isDetailPending(w, gaveUp));
       const sorted = model.sortWorks(pending, "purchase_date", "desc");
       return sorted.slice(0, Math.max(0, limit)).map((w) => ({
+        key: w.key,
+        source: w.source,
         work_id: w.work_id,
         title: w.title,
-        detail_url: "https://store.komiflo.com/item/" + w.work_id,
+        detail_url: detailUrlForWork(w),
       }));
+    }
+
+    /*
+     * Komiflo 分だけの対象一覧 (互換用)。意味論は listPendingDetails と
+     * 同じで、Komiflo の期待項目 (出版社・レーベル) が欠けた収集済み
+     * 作品も含む。
+     */
+    async function listKomifloPendingDetails(limit = 60) {
+      const all = await listPendingDetails(Number.MAX_SAFE_INTEGER);
+      return all
+        .filter((x) => x.source === "komiflo")
+        .slice(0, Math.max(0, limit))
+        .map((x) => ({
+          work_id: x.work_id,
+          title: x.title,
+          detail_url: x.detail_url,
+        }));
     }
 
     async function enrichQueueStats() {
       const works = await allWorks();
       const attempts = await backend.getAll("enrich_attempts");
       return {
-        // 未収集の件数には、再収集対象のブックス (収集済みだが購入日・
-        // カテゴリーが欠けているもの) も含める
+        // 未収集の件数には、期待項目が欠けた収集済み作品
+        // (再収集対象) も含める
         unenriched: works.filter(
-          (w) =>
-            !w.enriched_at ||
-            (w.source === "fanza_books" && (!w.purchase_date || !w.category))
+          (w) => !w.enriched_at || missingDetailFields(w).length > 0
         ).length,
         gave_up: attempts.filter((a) => a.gave_up).length,
         attempted: attempts.length,
@@ -1078,6 +1205,7 @@
       importRows,
       upgradeCoverUrls,
       repairKomifloEnrichedMarks,
+      repairPublisherLabelFields,
       importCsvText,
       importJsonText,
       restoreShelves,
@@ -1102,8 +1230,9 @@
       mergeWorks,
       applyEnrichment,
       applyReceiptDates,
+      listPendingDetails,
       listKomifloPendingDetails,
-      nextEnrichWork,
+      missingDetailFields,
       recordEnrichFailure,
       applyEnrichResult,
       enrichQueueStats,

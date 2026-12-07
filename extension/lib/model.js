@@ -263,6 +263,8 @@ work_id: workId,
 title: String(row.title || "").trim(),
 creator: String(row.creator || "").trim(),
 category: String(row.category || "").trim(),
+publisher: String(row.publisher || "").trim(),
+label: String(row.label || "").trim(),
 purchase_date: String(row.purchase_date || "").trim() || null,
 cover_url: sanitiseCoverUrl(row.cover_url),
 detail_url: sanitiseUrl(row.detail_url),
@@ -300,6 +302,8 @@ if (
 tooLong(out.title, MAX_TEXT_FIELD) ||
 tooLong(out.creator, MAX_TEXT_FIELD) ||
 tooLong(out.category, MAX_TEXT_FIELD) ||
+tooLong(out.publisher, MAX_TEXT_FIELD) ||
+tooLong(out.label, MAX_TEXT_FIELD) ||
 tooLong(out.series, MAX_TEXT_FIELD) ||
 tooLong(out.note, MAX_NOTE_FIELD) ||
 out.meta_tags.length > MAX_TAGS ||
@@ -435,7 +439,9 @@ return works.filter((w) => {
 if (q) {
 const hit =
 (w.title || "").toLowerCase().includes(q) ||
-(w.creator || "").toLowerCase().includes(q);
+(w.creator || "").toLowerCase().includes(q) ||
+(w.publisher || "").toLowerCase().includes(q) ||
+(w.label || "").toLowerCase().includes(q);
 if (!hit) return false;
 }
 if (f.source && w.source!== f.source) return false;
