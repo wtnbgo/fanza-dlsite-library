@@ -709,20 +709,57 @@ async function runCatalogStep(source, stepLabel) {
   }
 }
 
-// Komiflo 作品ページ1件: 専用タブを開いて収集し、終わったら閉じる
-async function runKomifloItemStep(item) {
-  const label = "Komiflo 作品詳細 (" + item.work_id + ")";
-  const tab = await chrome.tabs.create({ url: item.detail_url, active: true });
-  const jobId = jobLib.newJobId();
-  await jobRegistry.register("komiflo_item", jobId, tab.id);
+/*
+ * Komiflo の作品ページ (/item/{id}) は、新しいタブで直接開くと空ページ
+ * や 404 になる (2026-12-07 ユーザー実地確認: 他に Komiflo のタブが
+ * 無い状態で新規タブに URL を入れると 100% 再現し、ストアのページを
+ * 一度読み込んだタブからなら入れる)。タブごとのセッション状態
+ * (sessionStorage 相当) をストア側のページが確立するためで、作品ごとに
+ * 新規タブを開く従来方式はこの条件に当たり、「作品ページの描画を
+ * 待っています…」で固まった。対策として、作品詳細ジョブではタブを
+ * 1つだけ開き、まずストアのトップで温めてから、同じタブを作品ページへ
+ * 順に遷移させる (同一タブ内の遷移ではセッション状態が保持される)。
+ * 目録・明細ページは入口ページなので、冷えたタブでも従来どおり開ける。
+ */
+const KOMIFLO_STORE_TOP_URL = "https://store.komiflo.com/";
+const KOMIFLO_WARMUP_FALLBACK_URL = "https://store.komiflo.com/item/list/mycontents";
+
+// ストアのトップを読み込んでタブを温める。トップが読み込めなければ
+// 購入一覧ページで温め直す。どちらも失敗したら例外にする。
+async function openKomifloWarmTab() {
+  let tab = await chrome.tabs.create({ url: KOMIFLO_STORE_TOP_URL, active: true });
   try {
     await waitForTabComplete(tab.id);
-    // 開いた先が想定の作品ページであることを確認してから開始する
+  } catch (e) {
+    try {
+      await chrome.tabs.update(tab.id, { url: KOMIFLO_WARMUP_FALLBACK_URL });
+      await waitForTabComplete(tab.id, KOMIFLO_WARMUP_FALLBACK_URL);
+    } catch (e2) {
+      // タブ自体が消えている場合は作り直して温める
+      tab = await chrome.tabs.create({ url: KOMIFLO_WARMUP_FALLBACK_URL, active: true });
+      await waitForTabComplete(tab.id);
+    }
+  }
+  await sleepMs(TAB_SETTLE_MS);
+  return tab;
+}
+
+// Komiflo 作品ページ1件: 温めたタブを作品ページへ遷移させて収集する。
+// タブの所有権は呼び出し側 (collectKomifloItemDetails) にあり、
+// ここでは閉じない (閉じるのはジョブ終了時の呼び出し側)。
+async function runKomifloItemStep(item, tabId) {
+  const label = "Komiflo 作品詳細 (" + item.work_id + ")";
+  const jobId = jobLib.newJobId();
+  await jobRegistry.register("komiflo_item", jobId, tabId);
+  try {
+    await chrome.tabs.update(tabId, { url: item.detail_url });
+    await waitForTabComplete(tabId, item.detail_url);
+    // 着いた先が想定の作品ページであることを確認してから開始する
     // (URL は検証済み ID から組み立ててあるが、リダイレクト等で
     // 別ページに落ちていたら開始しない)
     let loadedUrl = "";
     try {
-      const loaded = await chrome.tabs.get(tab.id);
+      const loaded = await chrome.tabs.get(tabId);
       loadedUrl = (loaded && loaded.url) || "";
     } catch (e) {
       /* 取得できなければ不一致として扱う */
@@ -745,10 +782,10 @@ async function runKomifloItemStep(item) {
     await sleepMs(TAB_SETTLE_MS);
     const done = waitForDone("komiflo_item", ITEM_STEP_TIMEOUT_MS, label, {
       jobId,
-      tabId: tab.id,
+      tabId,
     });
     try {
-      await sendStart(tab.id, "komiflo_item", label, jobId);
+      await sendStart(tabId, "komiflo_item", label, jobId);
       const result = await done;
       if (!result.ok) {
         throw namedError("StepError", result.summary || label + " の収集が失敗しました");
@@ -760,12 +797,6 @@ async function runKomifloItemStep(item) {
     }
   } finally {
     await jobRegistry.clear("komiflo_item");
-    // タイムアウト時もタブを閉じる (残ったスクリプトの遅延 LC_DONE を防ぐ)
-    try {
-      await chrome.tabs.remove(tab.id);
-    } catch (e) {
-      /* 既に閉じられている場合は何もしない */
-    }
   }
 }
 
@@ -789,32 +820,55 @@ function startKomifloBundle() {
 }
 
 /*
- * Komiflo 作品詳細の収集本体 (単独ジョブ用)。詳細が未収集の作品を
- * 1件ずつタブで開いて収集する。1件の失敗 (タイムアウト・停止条件・
- * データなし) でジョブ全体は止めず、件数を数えて次へ進む。
+ * Komiflo 作品詳細の収集本体 (単独ジョブ用)。詳細が未収集の作品を、
+ * 温めた1つのタブを順に遷移させて収集する (タブを温める理由は
+ * openKomifloWarmTab のコメント参照)。1件の失敗 (タイムアウト・
+ * 停止条件・データなし) でジョブ全体は止めず、件数を数えて次へ進む。
  * まとめて収集から分離した理由は、実地で1件の固まりがジョブ全体を
- * 止めてしまったため (2026-12-07)。強制終了された場合は、その時点で
- * ジョブ自体を中止する (失敗として飲まない)。
+ * 止めてしまったため (2026-12-07)。タブはジョブ終了時に必ず閉じる
+ * (完了・エラー・強制終了のいずれでも finally で閉じる)。強制終了
+ * された場合は、その時点でジョブ自体を中止する (失敗として飲まない)。
  */
 async function collectKomifloItemDetails() {
   const store = await getStore();
   const items = await store.listKomifloPendingDetails(60);
   let okCount = 0;
   let failCount = 0;
-  for (const item of items) {
-    if (jobCancelRequested) {
-      throw namedError("StepError", "ジョブが強制終了されました");
+  if (items.length === 0) return { total: 0, okCount, failCount };
+  let tab = null;
+  try {
+    tab = await openKomifloWarmTab();
+    for (const item of items) {
+      if (jobCancelRequested) {
+        throw namedError("StepError", "ジョブが強制終了されました");
+      }
+      // 温めたタブがユーザーに閉じられていたら、残り全件を失敗として
+      // 数え続けるのではなくジョブを中止する (ステップ側のタブ削除
+      // 検知と同じ扱い)
+      try {
+        await chrome.tabs.get(tab.id);
+      } catch (e) {
+        throw namedError("StepError", "収集ページのタブが閉じられたため中止しました");
+      }
+      await setJobStatus({
+        step: "作品詳細 " + (okCount + failCount + 1) + "/" + items.length,
+        message: "「" + item.title + "」の作品ページを開いて収集中…",
+      });
+      try {
+        await runKomifloItemStep(item, tab.id);
+        okCount += 1;
+      } catch (e) {
+        if (jobCancelRequested) throw e;
+        failCount += 1;
+      }
     }
-    await setJobStatus({
-      step: "作品詳細 " + (okCount + failCount + 1) + "/" + items.length,
-      message: "「" + item.title + "」の作品ページを開いて収集中…",
-    });
-    try {
-      await runKomifloItemStep(item);
-      okCount += 1;
-    } catch (e) {
-      if (jobCancelRequested) throw e;
-      failCount += 1;
+  } finally {
+    if (tab) {
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch (e) {
+        /* 既に閉じられている場合は何もしない */
+      }
     }
   }
   return { total: items.length, okCount, failCount };
