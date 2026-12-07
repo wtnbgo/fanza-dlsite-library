@@ -812,3 +812,192 @@ test("upgradeCoverUrls: 保存済みの小さい表紙だけを原寸に書き�
   assert.equal(r2.scanned, 4);
   assert.equal(r2.updated, 0);
 });
+
+test("Komiflo work_id 移行: 同タイトルの旧 ID 行が正しい ID へ移る", async () => {
+  const store = newStore();
+  // 旧コレクターが取り込んだ、ビューア ID を work_id にした行
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "33056",
+      title: "HB×RS",
+      creator: "著者",
+      category: "book",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "https://store.komiflo.com/item/33056",
+    },
+  ]);
+  const oldKey = model.workKey("komiflo", "33056");
+  const before = await store.getWork(oldKey);
+  // ユーザー状態・購入日・拡張メタを旧行に蓄積しておく
+  await store.updateWork(oldKey, { read_status: "読了", note: "メモ" });
+  await store.setUserTags(oldKey, ["お気に入り"]);
+  await store.applyReceiptDates([{ title: "HB×RS", date: "2023/07/21" }]);
+  await store.applyEnrichment([
+    {
+      source: "komiflo",
+      work_id: "33056",
+      release_date: "2020-01-01",
+      extra: { "出版社名": "出版社" },
+      meta_tags: ["タグ"],
+    },
+  ]);
+  const shelfId = await store.createShelf("テスト棚", "", [oldKey]);
+
+  // 修正後コレクターの行 (正しいストア作品 ID、購入日は空で来る)
+  const result = await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1995",
+      title: "HB×RS",
+      creator: "著者",
+      category: "book",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "https://store.komiflo.com/item/1995",
+    },
+  ]);
+  // 新規追加ではなく更新として数えられる
+  assert.deepEqual(result, { added: 0, updated: 1, skipped: 0 });
+
+  // 旧行は消え、新しい ID の行に保持データが引き継がれる
+  assert.equal(await store.getWork(oldKey), null);
+  const moved = await store.getWorkBySourceId("komiflo", "1995");
+  assert.equal(moved.detail_url, "https://store.komiflo.com/item/1995");
+  assert.equal(moved.read_status, "読了");
+  assert.equal(moved.note, "メモ");
+  assert.deepEqual(moved.user_tags, ["お気に入り"]);
+  assert.equal(moved.purchase_date, "2023-07-21");
+  assert.equal(moved.release_date, "2020-01-01");
+  assert.equal(moved.extra["出版社名"], "出版社");
+  assert.deepEqual(moved.meta_tags, ["タグ"]);
+  assert.ok(moved.enriched_at);
+  assert.equal(moved.added_at, before.added_at);
+  assert.equal(moved.first_seen_at, before.first_seen_at);
+  // 本棚所属も新しいキーへ移る
+  assert.deepEqual(moved.shelf_ids, [shelfId]);
+  const members = await store.shelfWorks(shelfId);
+  assert.deepEqual(
+    members.map((w) => w.work_id),
+    ["1995"]
+  );
+  const st = await store.stats();
+  assert.equal(st.total, 1);
+});
+
+test("Komiflo work_id 移行: 同タイトルの候補が複数あると移行しない", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "33056",
+      title: "同題",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/33056",
+    },
+    {
+      source: "komiflo",
+      work_id: "33057",
+      title: "同題",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/33057",
+    },
+  ]);
+  const result = await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1995",
+      title: "同題",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/1995",
+    },
+  ]);
+  // 候補が2件あるため移行せず、新規追加になる。旧行は両方残る
+  assert.deepEqual(result, { added: 1, updated: 0, skipped: 0 });
+  const st = await store.stats();
+  assert.equal(st.total, 3);
+  assert.ok(await store.getWorkBySourceId("komiflo", "33056"));
+  assert.ok(await store.getWorkBySourceId("komiflo", "33057"));
+  const added = await store.getWorkBySourceId("komiflo", "1995");
+  assert.equal(added.read_status, "未読");
+});
+
+test("Komiflo work_id 移行: 候補が無い場合と他ソースの同タイトルでは移行しない", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "dlsite",
+      work_id: "RJ999999",
+      title: "共通タイトル",
+      creator: "",
+      category: "book",
+      purchase_date: "2020-01-01",
+      detail_url: "",
+    },
+    {
+      source: "komiflo",
+      work_id: "555",
+      title: "別の作品",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "",
+    },
+  ]);
+  const result = await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1995",
+      title: "共通タイトル",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/1995",
+    },
+  ]);
+  // komiflo 側に同タイトル候補は無く、他ソースの同タイトルは候補に
+  // ならないため、通常の新規追加になる
+  assert.deepEqual(result, { added: 1, updated: 0, skipped: 0 });
+  assert.ok(await store.getWorkBySourceId("dlsite", "RJ999999"));
+  assert.ok(await store.getWorkBySourceId("komiflo", "555"));
+  const added = await store.getWorkBySourceId("komiflo", "1995");
+  assert.equal(added.read_status, "未読");
+});
+
+test("Komiflo work_id 移行: ペイロードに detail_url が無ければ正しい ID から組み立てる", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "33056",
+      title: "HB×RS",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "https://store.komiflo.com/item/33056",
+    },
+  ]);
+  const result = await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1995",
+      title: "HB×RS",
+      creator: "",
+      category: "book",
+      purchase_date: "",
+      detail_url: "",
+    },
+  ]);
+  assert.deepEqual(result, { added: 0, updated: 1, skipped: 0 });
+  const moved = await store.getWorkBySourceId("komiflo", "1995");
+  // 旧行の誤った URL を引き継がず、正しい ID の URL になる
+  assert.equal(moved.detail_url, "https://store.komiflo.com/item/1995");
+  assert.equal(await store.getWorkBySourceId("komiflo", "33056"), null);
+});

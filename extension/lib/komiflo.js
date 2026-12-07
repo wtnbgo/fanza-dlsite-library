@@ -9,7 +9,8 @@
  * - 詳細ページは SPA + bot 保護のため、バックグラウンド fetch では
  *   読めない。詳細収集は描画済みページ上のコンテンツスクリプトが担う
  * ここには DOM に依存しない純粋関数 (署名付き URL の処理、一覧の
- * ビューアリンクからの ID 抽出・タイトル選択・終端判定・ページネーション、
+ * カード特定とレビューリンクからのストア作品 ID 抽出・タイトル選択・
+ * 終端判定・ページネーション、
  * 日付正規化、明細タイトル→日付の突き合わせ、ツアーの集計と
  * ウォッチドッグ判断) だけを置く。
  * ブラウザでは self.__lcKomiflo、Node では module.exports として公開する。
@@ -45,11 +46,20 @@
   }
 
   /*
-   * 購入一覧の各作品は「今すぐ読む」ビューアリンク
-   * (https://komiflo.com/comics/{数値ID}/1) で識別する。一覧ページには
-   * /item/{id} へのリンクが一切無く、タイトルもリンクではないため、
-   * 作品 ID の唯一の手がかりがこのリンクになる。
-   * ビューアリンクの href から作品 ID を取り出す (該当しなければ null)。
+   * Komiflo には ID が2体系ある:
+   * - ストア作品 ID: 作品ページ /item/{数値ID} の ID。蔵書の work_id は
+   *   こちらを使う。一覧ページに作品ページそのものへのリンクは無いが、
+   *   各カードにはレビューページへのリンク (/item/{数値ID}/review) が
+   *   あり、そこからストア作品 ID が取れる (共有コントロールの URL にも
+   *   作品ページ URL が埋め込まれている)。
+   * - ビューア ID: 「今すぐ読む」リンク (komiflo.com/comics/{数値ID}/...)
+   *   の ID。ストア作品 ID とは別体系で、同じ作品でも値が違う
+   *   (例: ストア作品 ID 1995 の作品のビューア ID は 33056)。
+   *   こちらを work_id に使うと detail_url が別作品 (または存在しない
+   *   作品) を指してしまうため、絶対に work_id として使わない。
+   *   ビューアリンクは一覧でカードを特定する目印としてだけ使う。
+   * ビューアリンクの href からビューア ID を取り出す (該当しなければ
+   * null)。カードの特定・件数判定専用で、work_id には使わない。
    */
   const VIEWER_HREF_RE = /^https:\/\/komiflo\.com\/comics\/(\d+)(?:[/?#]|$)/;
 
@@ -59,7 +69,22 @@
     return m ? m[1] : null;
   }
 
-  // 検証済みの数値 ID から作品ページ URL を組み立てる (数値でなければ null)
+  /*
+   * レビューリンクの href (/item/{数値ID}/review、相対でも絶対でも可)
+   * からストア作品 ID を取り出す (該当しなければ null)。
+   * これが蔵書の work_id になる ID。
+   */
+  const REVIEW_HREF_RE =
+    /^(?:https:\/\/store\.komiflo\.com)?\/item\/(\d+)\/review(?:[/?#]|$)/;
+
+  function storeItemIdFromReviewHref(href) {
+    if (!href) return null;
+    const m = String(href).match(REVIEW_HREF_RE);
+    return m ? m[1] : null;
+  }
+
+  // 検証済みの数値 ID (ストア作品 ID) から作品ページ URL を組み立てる
+  // (数値でなければ null)
   function detailUrlFor(workId) {
     const id = String(workId == null ? "" : workId);
     return /^\d+$/.test(id) ? "https://store.komiflo.com/item/" + id : null;
@@ -330,6 +355,7 @@
     SOURCE,
     stripSignedUrl,
     viewerWorkId,
+    storeItemIdFromReviewHref,
     detailUrlFor,
     pickTitle,
     newIdsAmong,

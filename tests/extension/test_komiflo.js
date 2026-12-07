@@ -3,7 +3,8 @@
  * Komiflo 対応のテスト (Node)。
  *
  * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、一覧の
- *   ビューアリンクからの ID 抽出・タイトル選択・新規 ID による終端判定、
+ *   レビューリンクからのストア作品 ID 抽出・タイトル選択・新規 ID に
+ *   よる終端判定、
  *   ページネーションからの最終ページ判定、作品詳細ツアーの結果集計、
  *   購入明細の日付抽出
  *   (和文形式・スラッシュ形式) とタイトル→日付の突き合わせ:
@@ -70,6 +71,30 @@ test("viewerWorkId: ビューアリンクから作品 ID を取り出す", () =>
   assert.equal(K.viewerWorkId("https://example.com/comics/1995/1"), null);
   assert.equal(K.viewerWorkId(""), null);
   assert.equal(K.viewerWorkId(null), null);
+});
+
+test("storeItemIdFromReviewHref: レビューリンクからストア作品 ID を取り出す", () => {
+  // カード内のレビューリンクは相対 URL で出る
+  assert.equal(K.storeItemIdFromReviewHref("/item/1995/review"), "1995");
+  assert.equal(K.storeItemIdFromReviewHref("/item/871/review"), "871");
+  // 絶対 URL でもよい
+  assert.equal(
+    K.storeItemIdFromReviewHref("https://store.komiflo.com/item/1995/review"),
+    "1995"
+  );
+  // クエリ・末尾スラッシュは許容する
+  assert.equal(K.storeItemIdFromReviewHref("/item/42/review?from=list"), "42");
+  assert.equal(K.storeItemIdFromReviewHref("/item/42/review/"), "42");
+  // 作品ページそのものや、レビュー以外のパスは対象外
+  assert.equal(K.storeItemIdFromReviewHref("/item/1995"), null);
+  assert.equal(K.storeItemIdFromReviewHref("/item/1995/reviewx"), null);
+  assert.equal(K.storeItemIdFromReviewHref("/item/abc/review"), null);
+  // ビューアリンク (別体系の ID) はレビューリンクではない
+  assert.equal(K.storeItemIdFromReviewHref("https://komiflo.com/comics/33056/1"), null);
+  // 他ホストの同形パスは拾わない
+  assert.equal(K.storeItemIdFromReviewHref("https://example.com/item/1995/review"), null);
+  assert.equal(K.storeItemIdFromReviewHref(""), null);
+  assert.equal(K.storeItemIdFromReviewHref(null), null);
 });
 
 test("detailUrlFor: 数値 ID からのみ作品ページ URL を組み立てる", () => {

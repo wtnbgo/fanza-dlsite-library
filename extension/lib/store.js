@@ -61,6 +61,34 @@
     );
   }
 
+  /*
+   * 既存レコードへ取り込み行の目録項目をマージする (再 import の更新と、
+   * Komiflo の work_id 移行で共用する意味論)。
+   * 目録項目だけを更新し、既読状態・メモ・user_tags・本棚所属・
+   * added_at・first_seen_at・enriched_at は既存レコードのものを保持する。
+   * 文字列の目録項目は、コレクター側で空欄になった再取り込みで既存値を
+   * 消さないよう、空でない値が来た時だけ上書きする (ブックスは著者が
+   * 空欄で収集されるため、無条件上書きだと蓄積済みの著者が全件消えて
+   * しまう)。購入日も、詳細収集で埋まった既存値を目録の再取り込み
+   * (空欄) で消さないよう、値がある時だけ上書きする。
+   */
+  function mergeRowIntoExisting(existing, row, now) {
+    const rec = { ...existing };
+    if (nonEmptyString(row.title)) rec.title = row.title;
+    if (nonEmptyString(row.creator)) rec.creator = row.creator;
+    if (nonEmptyString(row.category)) rec.category = row.category;
+    if (row.purchase_date != null) rec.purchase_date = row.purchase_date;
+    if (nonEmptyString(row.cover_url)) rec.cover_url = row.cover_url;
+    if (nonEmptyString(row.detail_url)) rec.detail_url = row.detail_url;
+    if (row.series != null) rec.series = row.series;
+    if (row.release_date != null) rec.release_date = row.release_date;
+    if (row.page_count != null) rec.page_count = row.page_count;
+    if (row.extra) rec.extra = { ...(rec.extra || {}), ...row.extra };
+    rec.last_seen_at = now;
+    if (row.meta_tags.length) rec.meta_tags = dedupe(row.meta_tags);
+    return rec;
+  }
+
   function createStore(backend) {
     let seqCounter = null;
 
@@ -123,6 +151,68 @@
 
     /* ---- import / export ---- */
 
+    /*
+     * Komiflo の work_id 移行 (ID 体系の取り違えの修復)。
+     * 旧コレクターはビューア ID (komiflo.com/comics/{id}) を work_id に
+     * 使っていたため、既存行の ID と detail_url が別作品を指している。
+     * 正しいストア作品 ID の行を取り込むとき、同タイトルの旧行が
+     * ちょうど1件だけあれば、その行の保持データ (既読状態・メモ・
+     * user_tags・本棚所属・added_at・購入日・拡張メタ) を新しい ID の
+     * レコードへ引き継ぎ、旧行を削除する。一連の書き込みは
+     * トランザクション内で行い、途中失敗で二重に残らないようにする。
+     * 戻り値: 移行できたら true (旧行が既に消えていたら false)。
+     */
+    async function migrateKomifloWorkId(oldRow, row, key, now) {
+      const apply = async (tx) => {
+        const old = await tx.get("works", oldRow.key);
+        if (!old) return false;
+        const rec = mergeRowIntoExisting(old, row, now);
+        rec.key = key;
+        rec.work_id = row.work_id;
+        // detail_url はペイロードの値がマージで優先される。ペイロードが
+        // 空で旧行の誤った URL が残る場合は、正しい ID から組み立て直す
+        if (!nonEmptyString(row.detail_url)) {
+          const rebuilt = komiflo ? komiflo.detailUrlFor(row.work_id) : null;
+          if (rebuilt) rec.detail_url = rebuilt;
+        }
+        // added_at / first_seen_at は古い方を残す
+        if (row.added_at && (!rec.added_at || row.added_at < rec.added_at)) {
+          rec.added_at = row.added_at;
+        }
+        if (
+          row.first_seen_at &&
+          (!rec.first_seen_at || row.first_seen_at < rec.first_seen_at)
+        ) {
+          rec.first_seen_at = row.first_seen_at;
+        }
+        await tx.put("works", rec);
+        // 本棚所属を旧キーから新キーへ移す (既にある本棚では重複させない)
+        const shelfRows = await tx.getAll("shelf_works");
+        for (const r of shelfRows) {
+          if (r.work_key !== oldRow.key) continue;
+          await tx.delete("shelf_works", [r.shelf_id, oldRow.key]);
+          const dup = await tx.get("shelf_works", [r.shelf_id, key]);
+          if (!dup) {
+            await tx.put("shelf_works", {
+              shelf_id: r.shelf_id,
+              work_key: key,
+              position: r.position || 0,
+            });
+          }
+        }
+        await tx.delete("enrich_attempts", oldRow.key);
+        await tx.delete("works", oldRow.key);
+        return true;
+      };
+      if (typeof backend.transact === "function") {
+        return backend.transact(
+          ["works", "shelf_works", "enrich_attempts"],
+          apply
+        );
+      }
+      return apply(backend);
+    }
+
     async function importRows(rawRows, opts = {}) {
       const note = opts.note || "";
       const kind = opts.kind || "import";
@@ -153,11 +243,56 @@
       let updated = 0;
       const now = model.nowIso();
       const sources = new Set();
+      /*
+       * Komiflo の work_id 移行の候補は、取り込み開始時点の komiflo
+       * 作品のスナップショットから探す。取り込み途中で作られた行まで
+       * 候補に含めると、同じバッチの中で移行が往復しかねないため、
+       * 開始時点の状態だけを見る。
+       */
+      let komifloSnapshot = null;
+      if (rows.some((r) => r.source === "komiflo")) {
+        komifloSnapshot = (await backend.getAll("works")).filter(
+          (w) => w.source === "komiflo"
+        );
+      }
+      const migratedFrom = new Set();
       for (const row of rows) {
         sources.add(row.source);
         const key = model.workKey(row.source, row.work_id);
         const existing = await backend.get("works", key);
         if (!existing) {
+          /*
+           * Komiflo の ID 移行: この ID の行が無く、同タイトルで ID の
+           * 違う既存行がちょうど1件だけある場合は、別作品ではなく
+           * ID 体系の取り違えとみなし、その行を新しい ID へ移行する
+           * (候補が0件・複数件なら通常の新規追加にする)。
+           */
+          let migrated = false;
+          if (
+            row.source === "komiflo" &&
+            komifloSnapshot &&
+            nonEmptyString(row.title)
+          ) {
+            const candidates = komifloSnapshot.filter(
+              (w) =>
+                w.work_id !== row.work_id &&
+                !migratedFrom.has(w.key) &&
+                String(w.title || "").trim() === row.title
+            );
+            if (candidates.length === 1) {
+              migrated = await migrateKomifloWorkId(
+                candidates[0],
+                row,
+                key,
+                now
+              );
+              if (migrated) migratedFrom.add(candidates[0].key);
+            }
+          }
+          if (migrated) {
+            updated += 1;
+            continue;
+          }
           const rec = {
             key,
             seq: await nextSeq(),
@@ -185,28 +320,10 @@
           await backend.put("works", rec);
           added += 1;
         } else {
-          const rec = { ...existing };
-          // 目録項目だけ更新する。既読状態・メモ・user_tags・本棚所属・
-          // added_at・first_seen_at は保持する。
-          // 文字列の目録項目は、コレクター側で空欄になった再取り込みで
-          // 既存値を消さないよう、空でない値が来た時だけ上書きする
-          // (ブックスは著者が空欄で収集されるため、無条件上書きだと
-          // 蓄積済みの著者が全件消えてしまう)
-          if (nonEmptyString(row.title)) rec.title = row.title;
-          if (nonEmptyString(row.creator)) rec.creator = row.creator;
-          if (nonEmptyString(row.category)) rec.category = row.category;
-          // 購入日は、詳細収集で埋まった既存値を目録の再取り込み (空欄) で
-          // 消さないよう、値がある時だけ上書きする (ブックス対策)
-          if (row.purchase_date != null) rec.purchase_date = row.purchase_date;
-          if (nonEmptyString(row.cover_url)) rec.cover_url = row.cover_url;
-          if (nonEmptyString(row.detail_url)) rec.detail_url = row.detail_url;
-          if (row.series != null) rec.series = row.series;
-          if (row.release_date != null) rec.release_date = row.release_date;
-          if (row.page_count != null) rec.page_count = row.page_count;
-          if (row.extra) rec.extra = { ...(rec.extra || {}), ...row.extra };
-          rec.last_seen_at = now;
-          if (row.meta_tags.length) rec.meta_tags = dedupe(row.meta_tags);
-          await backend.put("works", rec);
+          await backend.put(
+            "works",
+            mergeRowIntoExisting(existing, row, now)
+          );
           updated += 1;
         }
       }

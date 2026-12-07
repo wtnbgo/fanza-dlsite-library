@@ -6,10 +6,13 @@
  * 1. 購入一覧 (/item/list/mycontents) の目録収集。
  *    リスト表示 (?th=thlist) を ?page=0,1,... (0始まり) と実際に遷移して
  *    描画済み DOM から読む。1ページの件数は可変 (実測18件)。
- *    一覧には /item/{id} へのリンクが無く、タイトルもリンクではない。
- *    各作品は「今すぐ読む」ビューアリンク
- *    (https://komiflo.com/comics/{id}/1) で識別し、その近傍のテキストから
- *    タイトル (プレーンテキスト) と著者リンクを読む。
+ *    一覧には作品ページ (/item/{id}) そのものへのリンクが無く、
+ *    タイトルもリンクではない。カードの特定には「今すぐ読む」
+ *    ビューアリンク (https://komiflo.com/comics/{id}/...) を使うが、
+ *    その ID はビューア側の別体系なので work_id には使わない。
+ *    work_id は同じカード内にあるレビューリンク
+ *    (/item/{ストア作品ID}/review) から取る。タイトル
+ *    (プレーンテキスト) と著者リンクはカード近傍のテキストから読む。
  *    終端は、ページネーションのリンクから分かる最終ページに到達した
  *    時点で判定する (範囲外の次ページへ遷移すると、空ページの描画待ち
  *    で長時間固まるため)。リンクから最終ページが分からない場合は
@@ -83,8 +86,10 @@
 
   const VIEWER_SELECTOR = 'a[href^="https://komiflo.com/comics/"]';
 
-  // 「今すぐ読む」ビューアリンク (作品 ID を含む) を文書順に集める。
-  // 一覧ページには /item/{id} へのリンクが無いため、これが作品の印になる。
+  // 「今すぐ読む」ビューアリンクを文書順に集める。
+  // 一覧ページには作品ページへのリンクが無いため、これがカードの印に
+  // なる (リンク先のビューア ID は work_id ではない。lib/komiflo.js の
+  // 2体系の説明を参照)。
   function viewerAnchors() {
     const out = [];
     for (const a of document.querySelectorAll(VIEWER_SELECTOR)) {
@@ -132,6 +137,33 @@
     for (let depth = 0; el && depth < 12; depth += 1, el = el.parentElement) {
       if (viewerCountIn(el) !== 1) return null;
       if (el.querySelector('a[href*="artists="]')) return el;
+    }
+    return null;
+  }
+
+  // root 内のレビューリンクからストア作品 ID を読む (無ければ null)
+  function reviewStoreIdIn(root) {
+    if (!root || !root.querySelectorAll) return null;
+    for (const a of root.querySelectorAll("a[href]")) {
+      const id = K.storeItemIdFromReviewHref(a.getAttribute("href"));
+      if (id) return id;
+    }
+    return null;
+  }
+
+  /*
+   * ビューアリンクの属するカードのストア作品 ID を探す。ビューア
+   * リンクから祖先を辿り、ビューアリンクがちょうど1つだけの階層の
+   * 内側でレビューリンク (/item/{id}/review) を探す。別の作品の
+   * レビューリンクを拾わないよう、ビューアリンクが2つ以上含まれる
+   * 階層には進まない。見つからなければ null。
+   */
+  function findStoreItemId(anchor) {
+    let el = anchor.parentElement;
+    for (let depth = 0; el && depth < 12; depth += 1, el = el.parentElement) {
+      if (viewerCountIn(el) !== 1) return null;
+      const id = reviewStoreIdIn(el);
+      if (id) return id;
     }
     return null;
   }
@@ -220,10 +252,19 @@
     return "";
   }
 
-  // 1作品分を rows へマージする
-  function extractItem(rows, anchor, nextAnchor) {
-    const workId = K.viewerWorkId(anchor.getAttribute("href"));
-    if (!workId) return;
+  /*
+   * 1作品分を rows へマージする。work_id はカード内のレビューリンク
+   * から取るストア作品 ID。レビューリンクが無いカードは、ビューア ID
+   * で代用せずに取り込まない (diagnostics.noReview に数えて呼び出し側
+   * が結果表示に含める)。戻り値は取り込んだストア作品 ID
+   * (取り込まなかった場合は null)。
+   */
+  function extractItem(rows, anchor, nextAnchor, diagnostics) {
+    const workId = findStoreItemId(anchor);
+    if (!workId) {
+      if (diagnostics) diagnostics.noReview += 1;
+      return null;
+    }
     const container = findItemContainer(anchor);
     const scope = container ? [container] : segmentElements(anchor, nextAnchor);
 
@@ -259,16 +300,17 @@
       if (cover) rec.cover_url = cover;
     }
     rows[workId] = rec;
+    return workId;
   }
 
-  // 1ページ分を rows へマージし、このページで見えた ID を文書順に返す
-  function extractListPage(rows) {
+  // 1ページ分を rows へマージし、このページで取り込んだストア作品 ID
+  // を文書順に返す (終端判定はこの ID 列の新規分で行う)
+  function extractListPage(rows, diagnostics) {
     const anchors = viewerAnchors();
     const ids = [];
     anchors.forEach((a, i) => {
-      const workId = K.viewerWorkId(a.getAttribute("href"));
+      const workId = extractItem(rows, a, anchors[i + 1] || null, diagnostics);
       if (workId) ids.push(workId);
-      extractItem(rows, a, anchors[i + 1] || null);
     });
     return ids;
   }
@@ -315,7 +357,13 @@
       const hasItems = await waitForListRender();
       const rows = job.rows || {};
       const knownIds = Object.keys(rows);
-      const pageIds = hasItems ? extractListPage(rows) : [];
+      const diagnostics = { noReview: 0 };
+      const pageIds = hasItems ? extractListPage(rows, diagnostics) : [];
+      if (diagnostics.noReview > 0) {
+        // レビューリンクが無く取り込めなかったカードは、ページを
+        // またいで累計し、完了時の結果表示に含める
+        job.noReviewCount = (job.noReviewCount || 0) + diagnostics.noReview;
+      }
       job.rows = rows;
       const fresh = K.newIdsAmong(knownIds, pageIds);
       if (fresh.length === 0) {
@@ -366,7 +414,12 @@
     await saveJob(null);
     advancingCatalog = false;
     if (list.length === 0) {
-      const summary = "作品が1件も取れませんでした。購入一覧が表示されているか確認してください。";
+      const summary =
+        "作品が1件も取れませんでした。購入一覧が表示されているか確認してください。" +
+        (job.noReviewCount
+          ? " (カード " + job.noReviewCount + "件でレビューリンクが" +
+            "見つからず、作品 ID を特定できませんでした)"
+          : "");
       C.finishOverlay(summary, true);
       C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
       return;
@@ -377,6 +430,10 @@
     const summary =
       "完了: Komiflo " + list.length + "件を CSV に保存しました" +
       (noTitle ? " (うちタイトル未取得 " + noTitle + "件)" : "") +
+      (job.noReviewCount
+        ? " (レビューリンクが無く、作品 ID を特定できなかったため" +
+          "取り込めなかったカードが " + job.noReviewCount + "件ありました)"
+        : "") +
       "。サイト側に総件数表示が無いため、新規の作品が増えなくなる" +
       "ページまでの全ページ分を全件として扱っています。" +
       "購入日はストアに表示が無いため空欄です" +
@@ -795,9 +852,15 @@
     );
   }
 
+  /*
+   * 対象作品 (ストア作品 ID) のカードのビューアリンクを探す。
+   * カードの同定はビューアリンクではなく、同じカード内の
+   * レビューリンクが示すストア作品 ID で照合する (ビューア ID は
+   * 別体系で、対象の work_id とは一致しない)。
+   */
   function findAnchorFor(workId) {
     for (const a of viewerAnchors()) {
-      if (K.viewerWorkId(a.getAttribute("href")) === String(workId)) return a;
+      if (findStoreItemId(a) === String(workId)) return a;
     }
     return null;
   }
