@@ -248,6 +248,36 @@
   }
 
   /*
+   * 収集した行を内蔵アプリ (IndexedDB) へ直接取り込む。
+   * サービスワーカーが受け取り、(source, work_id) で upsert する。
+   * 失敗したら null を返す (CSV は別途ダウンロードされるので、
+   * そちらから取り込むこともできる)。
+   */
+  function importRows(rows) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: "LC_IMPORT_ROWS", rows }, (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) resolve(null);
+          else resolve(resp);
+        });
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  // 取り込み結果を完了サマリに添える文言
+  function importSummary(imp) {
+    if (!imp) {
+      return "内蔵アプリへの取り込みはできませんでした (ダウンロードした CSV から取り込めます)。";
+    }
+    return (
+      "内蔵アプリにも取り込みました (追加 " + imp.added + " 件 / 更新 " +
+      imp.updated + " 件)。"
+    );
+  }
+
+  /*
    * 収集ラン全体の枠組み: 二重起動防止、オーバーレイ、例外の報告。
    * run は async 関数で、完了サマリ文字列を返すこと。
    */
@@ -313,6 +343,8 @@
     removeOverlay,
     reportProgress,
     saveResult,
+    importRows,
+    importSummary,
     runCollection,
     listenForStart,
   };

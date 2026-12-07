@@ -1,0 +1,620 @@
+"use strict";
+/*
+ * 統合蔵書ライブラリ — データ層 (ストレージ上の蔵書ストア)
+ *
+ * Python スタンドアロン版 (app/db.py + importer.py + queries.py +
+ * enrich_worker.py のデータ操作) の振る舞いを IndexedDB 上に移植したもの。
+ * 実際のストレージは backend オブジェクト越しに触る:
+ *   backend.get(store, key) / getAll(store) / put(store, value) / delete(store, key)
+ * ブラウザでは lib/idb_backend.js、テストではインメモリ実装を使う。
+ *
+ * ストア構成:
+ *   works          key = source + "\u0000" + work_id。作品レコード全体を保持
+ *   shelves        id 自動採番 {id, name, description, created_at}
+ *   shelf_works    key = [shelf_id, work_key] {shelf_id, work_key, position}
+ *   sync_runs      id 自動採番 {id, kind, source, note, added, updated, created_at}
+ *   enrich_attempts key = work_key {work_key, attempts, last_attempt_at, gave_up}
+ *
+ * 作品レコードの項目は Python 版 works テーブル + user_tags / meta_tags の
+ * 配列を内包した形。加えて added_at (取り込み日) を保持する:
+ * 初回 import 日時で、再 import では上書きしない。購入日が無い作品の
+ * 並び順・収集順のフォールバック (model.effectiveDate) に使う。
+ */
+(function (root, factory) {
+  const model =
+    typeof module !== "undefined" && module.exports
+      ? require("./model.js")
+      : root.__lcModel;
+  const api = factory(model);
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else {
+    root.__lcStore = api;
+  }
+})(typeof self !== "undefined" ? self : this, function (model) {
+  const MAX_ATTEMPTS = 5;
+  const EXPORT_FORMAT = "fanza-dlsite-library/1";
+
+  function dedupe(list) {
+    return Array.from(new Set(list || []));
+  }
+
+  function tagListFrom(value) {
+    if (Array.isArray(value)) {
+      return dedupe(value.map((v) => String(v).trim()).filter((v) => v));
+    }
+    if (value == null) return [];
+    return dedupe(
+      String(value).split(",").map((v) => v.trim()).filter((v) => v)
+    );
+  }
+
+  function createStore(backend) {
+    let seqCounter = null;
+
+    async function nextSeq() {
+      if (seqCounter === null) {
+        const all = await backend.getAll("works");
+        seqCounter = all.reduce((m, w) => Math.max(m, w.seq || 0), 0);
+      }
+      seqCounter += 1;
+      return seqCounter;
+    }
+
+    async function allWorks() {
+      return backend.getAll("works");
+    }
+
+    async function shelfMembership() {
+      const rows = await backend.getAll("shelf_works");
+      const map = new Map();
+      for (const r of rows) {
+        if (!map.has(r.work_key)) map.set(r.work_key, []);
+        map.get(r.work_key).push(r.shelf_id);
+      }
+      return map;
+    }
+
+    function withShelfIds(work, membership) {
+      if (!work) return null;
+      return { ...work, shelf_ids: membership.get(work.key) || [] };
+    }
+
+    async function getWork(key) {
+      const work = await backend.get("works", key);
+      if (!work) return null;
+      return withShelfIds(work, await shelfMembership());
+    }
+
+    async function getWorkBySourceId(source, workId) {
+      return getWork(model.workKey(source, workId));
+    }
+
+    /* ---- 同期履歴 ---- */
+
+    async function recordSyncRun(kind, opts = {}) {
+      await backend.put("sync_runs", {
+        kind,
+        source: opts.source != null ? opts.source : null,
+        note: opts.note || "",
+        added: opts.added || 0,
+        updated: opts.updated || 0,
+        created_at: model.nowIso(),
+      });
+    }
+
+    async function listSyncRuns(limit = 30) {
+      const runs = await backend.getAll("sync_runs");
+      runs.sort((a, b) => (b.id || 0) - (a.id || 0));
+      return runs.slice(0, limit);
+    }
+
+    /* ---- import / export ---- */
+
+    async function importRows(rawRows, opts = {}) {
+      const note = opts.note || "";
+      const kind = opts.kind || "import";
+      let added = 0;
+      let updated = 0;
+      let skipped = 0;
+      const now = model.nowIso();
+      const sources = new Set();
+      for (const raw of rawRows || []) {
+        const row = model.normaliseRow(raw);
+        if (!row) {
+          skipped += 1;
+          continue;
+        }
+        sources.add(row.source);
+        const key = model.workKey(row.source, row.work_id);
+        const existing = await backend.get("works", key);
+        if (!existing) {
+          const rec = {
+            key,
+            seq: await nextSeq(),
+            source: row.source,
+            work_id: row.work_id,
+            title: row.title,
+            creator: row.creator,
+            category: row.category,
+            purchase_date: row.purchase_date,
+            cover_url: row.cover_url,
+            detail_url: row.detail_url,
+            series: row.series,
+            release_date: row.release_date,
+            page_count: row.page_count,
+            enriched_at: row.enriched_at != null ? row.enriched_at : null,
+            read_status: row.read_status !== undefined ? row.read_status : "未読",
+            note: row.note !== undefined ? row.note : "",
+            user_tags: "user_tags" in row ? dedupe(row.user_tags) : [],
+            meta_tags: dedupe(row.meta_tags),
+            added_at: row.added_at || row.first_seen_at || now,
+            first_seen_at: row.first_seen_at || now,
+            last_seen_at: row.last_seen_at || now,
+          };
+          await backend.put("works", rec);
+          added += 1;
+        } else {
+          const rec = { ...existing };
+          // 目録項目だけ更新する。既読状態・メモ・user_tags・本棚所属・
+          // added_at・first_seen_at は保持する
+          rec.title = row.title;
+          rec.creator = row.creator;
+          rec.category = row.category;
+          // 購入日は、詳細収集で埋まった既存値を目録の再取り込み (空欄) で
+          // 消さないよう、値がある時だけ上書きする (ブックス対策)
+          if (row.purchase_date != null) rec.purchase_date = row.purchase_date;
+          rec.cover_url = row.cover_url;
+          rec.detail_url = row.detail_url;
+          if (row.series != null) rec.series = row.series;
+          if (row.release_date != null) rec.release_date = row.release_date;
+          if (row.page_count != null) rec.page_count = row.page_count;
+          rec.last_seen_at = now;
+          if (row.meta_tags.length) rec.meta_tags = dedupe(row.meta_tags);
+          await backend.put("works", rec);
+          updated += 1;
+        }
+      }
+      await recordSyncRun(kind, {
+        source: sources.size ? Array.from(sources).sort().join(",") : null,
+        note,
+        added,
+        updated,
+      });
+      return { added, updated, skipped };
+    }
+
+    async function restoreShelves(shelves) {
+      for (const shelf of shelves || []) {
+        const name = String((shelf && shelf.name) || "").trim();
+        if (!name) continue;
+        const all = await backend.getAll("shelves");
+        let shelfId = null;
+        for (const s of all) {
+          if (s.name === name) {
+            shelfId = s.id;
+            break;
+          }
+        }
+        if (shelfId === null) {
+          shelfId = await createShelf(name, shelf.description || "");
+        }
+        const keys = [];
+        for (const pair of shelf.work_keys || []) {
+          if (!Array.isArray(pair) || pair.length < 2) continue;
+          const key = model.workKey(String(pair[0]), String(pair[1]));
+          if (await backend.get("works", key)) keys.push(key);
+        }
+        if (keys.length) await addWorksToShelf(shelfId, keys);
+      }
+    }
+
+    async function importCsvText(text, note = "") {
+      return importRows(model.parseCsv(text), { note });
+    }
+
+    async function importJsonText(text, note = "") {
+      const data = JSON.parse(text);
+      const rows = Array.isArray(data) ? data : data.works || [];
+      const result = await importRows(rows, { note });
+      if (data && !Array.isArray(data) && data.shelves) {
+        await restoreShelves(data.shelves);
+      }
+      return result;
+    }
+
+    async function exportWorks() {
+      const works = await allWorks();
+      const membership = await shelfMembership();
+      works.sort((a, b) => {
+        if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+        return a.work_id < b.work_id ? -1 : a.work_id > b.work_id ? 1 : 0;
+      });
+      return works.map((w) => withShelfIds(w, membership));
+    }
+
+    async function exportJson() {
+      const works = await exportWorks();
+      const shelves = await listShelves();
+      const payload = {
+        format: EXPORT_FORMAT,
+        works: works.map((w) => ({
+          source: w.source,
+          work_id: w.work_id,
+          title: w.title,
+          creator: w.creator,
+          category: w.category,
+          purchase_date: w.purchase_date,
+          cover_url: w.cover_url,
+          detail_url: w.detail_url,
+          series: w.series,
+          release_date: w.release_date,
+          page_count: w.page_count,
+          enriched_at: w.enriched_at,
+          read_status: w.read_status,
+          note: w.note,
+          user_tags: (w.user_tags || []).slice().sort(),
+          meta_tags: (w.meta_tags || []).slice().sort(),
+          first_seen_at: w.first_seen_at,
+          last_seen_at: w.last_seen_at,
+          added_at: w.added_at || w.first_seen_at,
+        })),
+        shelves: [],
+      };
+      for (const shelf of shelves) {
+        const members = await shelfWorks(shelf.id);
+        payload.shelves.push({
+          name: shelf.name,
+          description: shelf.description,
+          work_keys: members.map((w) => [w.source, w.work_id]),
+        });
+      }
+      return JSON.stringify(payload, null, 1);
+    }
+
+    async function exportCsv() {
+      const works = await exportWorks();
+      const header = model.CANONICAL_COLUMNS.concat([
+        "series",
+        "release_date",
+        "meta_tags",
+      ]);
+      const records = works.map((w) =>
+        model.CANONICAL_COLUMNS.map((c) => w[c] || "").concat([
+          w.series || "",
+          w.release_date || "",
+          (w.meta_tags || []).join("|"),
+        ])
+      );
+      return model.buildCsv(header, records);
+    }
+
+    /* ---- 一覧・集計 ---- */
+
+    async function listWorks(filters, opts = {}) {
+      const works = await exportWorks();
+      const filtered = model.filterWorks(works, filters || {});
+      const total = filtered.length;
+      const sorted = model.sortWorks(
+        filtered,
+        opts.sort || "purchase_date",
+        opts.direction || "desc"
+      );
+      let page = sorted;
+      if (opts.limit != null) {
+        page = sorted.slice(opts.offset || 0, (opts.offset || 0) + opts.limit);
+      }
+      return { works: page, total };
+    }
+
+    async function facetValues(field) {
+      const works = await allWorks();
+      const set = new Set();
+      for (const w of works) {
+        const v = w[field];
+        if (v != null && v !== "") set.add(v);
+      }
+      return Array.from(set).sort();
+    }
+
+    async function purchaseYears() {
+      const works = await allWorks();
+      const set = new Set();
+      for (const w of works) {
+        if (w.purchase_date) set.add(w.purchase_date.slice(0, 4));
+      }
+      return Array.from(set).sort().reverse();
+    }
+
+    async function taxonomy() {
+      return model.taxonomy(await allWorks());
+    }
+
+    async function findDuplicates() {
+      return model.findDuplicates(await exportWorks());
+    }
+
+    async function stats() {
+      const works = await allWorks();
+      const perSource = {};
+      let enriched = 0;
+      for (const w of works) {
+        perSource[w.source] = (perSource[w.source] || 0) + 1;
+        if (w.enriched_at) enriched += 1;
+      }
+      return { total: works.length, per_source: perSource, enriched };
+    }
+
+    /* ---- 本棚 ---- */
+
+    async function listShelves() {
+      const shelves = await backend.getAll("shelves");
+      const rows = await backend.getAll("shelf_works");
+      const counts = new Map();
+      for (const r of rows) counts.set(r.shelf_id, (counts.get(r.shelf_id) || 0) + 1);
+      shelves.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return shelves.map((s) => ({ ...s, count: counts.get(s.id) || 0 }));
+    }
+
+    async function createShelf(name, description = "", workKeys = []) {
+      const id = await backend.put("shelves", {
+        name,
+        description: description || "",
+        created_at: model.nowIso(),
+      });
+      if (workKeys && workKeys.length) await addWorksToShelf(id, workKeys);
+      return id;
+    }
+
+    async function addWorksToShelf(shelfId, workKeys) {
+      const rows = await backend.getAll("shelf_works");
+      let base = 0;
+      for (const r of rows) {
+        if (r.shelf_id === shelfId) base = Math.max(base, r.position || 0);
+      }
+      let i = 0;
+      for (const key of workKeys || []) {
+        const existing = await backend.get("shelf_works", [shelfId, key]);
+        if (existing) continue;
+        i += 1;
+        await backend.put("shelf_works", {
+          shelf_id: shelfId,
+          work_key: key,
+          position: base + i,
+        });
+      }
+    }
+
+    async function removeWorkFromShelf(shelfId, workKey) {
+      await backend.delete("shelf_works", [shelfId, workKey]);
+    }
+
+    async function updateShelf(shelfId, name, description) {
+      const shelf = await backend.get("shelves", shelfId);
+      if (!shelf) return;
+      await backend.put("shelves", {
+        ...shelf,
+        name,
+        description: description || "",
+      });
+    }
+
+    async function deleteShelf(shelfId) {
+      const rows = await backend.getAll("shelf_works");
+      for (const r of rows) {
+        if (r.shelf_id === shelfId) {
+          await backend.delete("shelf_works", [r.shelf_id, r.work_key]);
+        }
+      }
+      await backend.delete("shelves", shelfId);
+    }
+
+    async function shelfWorks(shelfId) {
+      const rows = (await backend.getAll("shelf_works")).filter(
+        (r) => r.shelf_id === shelfId
+      );
+      const membership = await shelfMembership();
+      const works = [];
+      for (const r of rows) {
+        const w = await backend.get("works", r.work_key);
+        if (w) works.push({ work: withShelfIds(w, membership), position: r.position || 0 });
+      }
+      works.sort((a, b) => {
+        if (a.position !== b.position) return a.position - b.position;
+        return (a.work.seq || 0) - (b.work.seq || 0);
+      });
+      return works.map((x) => x.work);
+    }
+
+    /* ---- 作品の編集 ---- */
+
+    async function setUserTags(key, tags) {
+      const work = await backend.get("works", key);
+      if (!work) return;
+      await backend.put("works", { ...work, user_tags: tagListFrom(tags) });
+    }
+
+    async function setMetaTags(key, tags) {
+      const work = await backend.get("works", key);
+      if (!work) return;
+      await backend.put("works", { ...work, meta_tags: tagListFrom(tags) });
+    }
+
+    // Python 版 web.py の _work_edit と同じ意味論:
+    // fields に含まれる項目だけを更新し、URL は https に検証する
+    async function updateWork(key, fields) {
+      const work = await backend.get("works", key);
+      if (!work) return null;
+      const rec = { ...work };
+      const has = (k) => Object.prototype.hasOwnProperty.call(fields, k);
+      if (has("title")) rec.title = String(fields.title);
+      if (has("creator")) rec.creator = String(fields.creator);
+      if (has("category")) rec.category = String(fields.category);
+      if (has("purchase_date")) {
+        rec.purchase_date = String(fields.purchase_date || "") || null;
+      }
+      if (has("cover_url")) {
+        rec.cover_url = model.sanitiseUrl(String(fields.cover_url || ""));
+      }
+      if (has("detail_url")) {
+        rec.detail_url = model.sanitiseUrl(String(fields.detail_url || ""));
+      }
+      if (has("read_status")) {
+        rec.read_status = String(fields.read_status || rec.read_status);
+      }
+      if (has("note")) rec.note = String(fields.note);
+      if (has("series")) rec.series = String(fields.series || "") || null;
+      if (has("release_date")) {
+        rec.release_date = String(fields.release_date || "") || null;
+      }
+      if (has("page_count")) {
+        const v = String(fields.page_count);
+        rec.page_count = /^\d+$/.test(v) ? parseInt(v, 10) : null;
+      }
+      if (fields.mark_enriched && !rec.enriched_at) {
+        rec.enriched_at = model.nowIso();
+      }
+      if (has("user_tags")) rec.user_tags = tagListFrom(fields.user_tags);
+      if (has("meta_tags")) rec.meta_tags = tagListFrom(fields.meta_tags);
+      await backend.put("works", rec);
+      return getWork(key);
+    }
+
+    /* ---- 拡張メタの適用 (収集結果の一括反映) ---- */
+
+    async function applyEnrichment(entries, note = "") {
+      let applied = 0;
+      let missing = 0;
+      const now = model.nowIso();
+      for (const entry of entries || []) {
+        if (!entry || !entry.source || !entry.work_id) {
+          missing += 1;
+          continue;
+        }
+        const key = model.workKey(String(entry.source), String(entry.work_id));
+        const work = await backend.get("works", key);
+        if (!work) {
+          missing += 1;
+          continue;
+        }
+        const rec = { ...work };
+        if (entry.series) rec.series = String(entry.series);
+        if (entry.release_date) rec.release_date = String(entry.release_date);
+        if (entry.purchase_date) rec.purchase_date = String(entry.purchase_date);
+        let pageCount = entry.page_count;
+        if (
+          (pageCount == null || pageCount === "") &&
+          entry.extra &&
+          typeof entry.extra === "object"
+        ) {
+          pageCount = entry.extra["ページ数"];
+        }
+        const pc = model.parsePageCount(pageCount);
+        if (pc != null) rec.page_count = pc;
+        if (entry.meta_tags != null) {
+          rec.meta_tags = model.splitTags(entry.meta_tags);
+        }
+        rec.enriched_at = now;
+        await backend.put("works", rec);
+        applied += 1;
+      }
+      await recordSyncRun("enrichment", {
+        note: note || "拡張メタを適用",
+        added: 0,
+        updated: applied,
+      });
+      return { applied, missing };
+    }
+
+    /* ---- 詳細収集 (公開ページ) のキュー管理 ---- */
+
+    // 次に収集する未収集作品。順序は実効日 (購入日 ?? 取り込み日) の新しい順
+    async function nextEnrichWork() {
+      const works = await allWorks();
+      const attempts = await backend.getAll("enrich_attempts");
+      const gaveUp = new Set(
+        attempts.filter((a) => a.gave_up).map((a) => a.work_key)
+      );
+      const pending = works.filter(
+        (w) => !w.enriched_at && !gaveUp.has(w.key)
+      );
+      if (!pending.length) return null;
+      const sorted = model.sortWorks(pending, "purchase_date", "desc");
+      return sorted[0];
+    }
+
+    async function recordEnrichFailure(workKey, giveUpNow = false) {
+      const row = await backend.get("enrich_attempts", workKey);
+      const attempts = (row ? row.attempts || 0 : 0) + 1;
+      const gaveUp = giveUpNow || attempts >= MAX_ATTEMPTS ? 1 : 0;
+      await backend.put("enrich_attempts", {
+        work_key: workKey,
+        attempts,
+        last_attempt_at: model.nowIso(),
+        gave_up: gaveUp,
+      });
+      return { attempts, gave_up: !!gaveUp };
+    }
+
+    async function applyEnrichResult(workKey, parsed) {
+      const work = await backend.get("works", workKey);
+      if (!work) return;
+      const rec = { ...work };
+      if (parsed.series != null) rec.series = parsed.series;
+      if (parsed.release_date != null) rec.release_date = parsed.release_date;
+      if (parsed.page_count != null) rec.page_count = parsed.page_count;
+      rec.enriched_at = model.nowIso();
+      if (parsed.meta_tags && parsed.meta_tags.length) {
+        rec.meta_tags = dedupe(parsed.meta_tags);
+      }
+      await backend.put("works", rec);
+      await backend.delete("enrich_attempts", workKey);
+    }
+
+    async function enrichQueueStats() {
+      const works = await allWorks();
+      const attempts = await backend.getAll("enrich_attempts");
+      return {
+        unenriched: works.filter((w) => !w.enriched_at).length,
+        gave_up: attempts.filter((a) => a.gave_up).length,
+        attempted: attempts.length,
+      };
+    }
+
+    return {
+      getWork,
+      getWorkBySourceId,
+      recordSyncRun,
+      listSyncRuns,
+      importRows,
+      importCsvText,
+      importJsonText,
+      restoreShelves,
+      exportJson,
+      exportCsv,
+      listWorks,
+      facetValues,
+      purchaseYears,
+      taxonomy,
+      findDuplicates,
+      stats,
+      listShelves,
+      createShelf,
+      addWorksToShelf,
+      removeWorkFromShelf,
+      updateShelf,
+      deleteShelf,
+      shelfWorks,
+      setUserTags,
+      setMetaTags,
+      updateWork,
+      applyEnrichment,
+      nextEnrichWork,
+      recordEnrichFailure,
+      applyEnrichResult,
+      enrichQueueStats,
+    };
+  }
+
+  return { createStore, MAX_ATTEMPTS, EXPORT_FORMAT };
+});

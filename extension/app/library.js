@@ -1,0 +1,1058 @@
+"use strict";
+/*
+ * 統合蔵書ライブラリ — アプリ画面
+ *
+ * Python スタンドアロン版 (app/web.py) の画面構成を拡張機能ページに
+ * 移植したもの。データは lib/store.js (IndexedDB) から読み書きする。
+ * 文字列は必ず textContent / DOM 構築で描画し、サイト由来のテキストを
+ * スクリプトとして解釈させない。
+ */
+const model = self.__lcModel;
+const enrichLib = self.__lcEnrich;
+const store = self.__lcStore.createStore(self.__lcIdbBackend.createIdbBackend());
+
+const PREFS_KEY = "lcUiPrefs";
+
+const state = {
+  tab: "list",
+  filters: model.emptyFilters(),
+  sort: "purchase_date",
+  direction: "desc",
+  view: "grid",
+  page: 1,
+  pageSize: 48,
+  selected: new Set(),
+  currentWorks: [],
+  total: 0,
+  shelfId: null,
+};
+
+/* ---- 小物 ---- */
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === "class") node.className = v;
+      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+      else if (k === "dataset") Object.assign(node.dataset, v);
+      else node.setAttribute(k, v === true ? "" : v);
+    }
+  }
+  for (const child of children.flat(9)) {
+    if (child == null || child === false) continue;
+    node.appendChild(
+      typeof child === "string" || typeof child === "number"
+        ? document.createTextNode(String(child))
+        : child
+    );
+  }
+  return node;
+}
+
+function flash(text, warn) {
+  const box = $("flash");
+  box.textContent = text || "";
+  box.className = warn ? "flash warn" : "flash";
+  box.hidden = !text;
+  if (text) window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function sourceLabel(source) {
+  return model.SOURCE_LABELS[source] || source;
+}
+
+function downloadText(filename, text, mime) {
+  const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: filename });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 5000);
+}
+
+function todayStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return "" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
+}
+
+/* ---- 設定 (表示・並び替え・絞り込みの保持) ---- */
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    if (prefs.filters) state.filters = { ...model.emptyFilters(), ...prefs.filters };
+    if (prefs.sort) state.sort = prefs.sort;
+    if (prefs.direction) state.direction = prefs.direction;
+    if (prefs.view) state.view = prefs.view;
+    if (prefs.pageSize) state.pageSize = prefs.pageSize;
+  } catch (e) {
+    /* 壊れた設定は無視する */
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        filters: state.filters,
+        sort: state.sort,
+        direction: state.direction,
+        view: state.view,
+        pageSize: state.pageSize,
+      })
+    );
+  } catch (e) {
+    /* 保存できなくても動作は続ける */
+  }
+}
+
+/* ---- ヘッダ統計 ---- */
+
+async function refreshHeaderStats() {
+  const st = await store.stats();
+  const per = model.SOURCES.map(
+    (s) => sourceLabel(s) + " " + (st.per_source[s] || 0) + "件"
+  ).join(" / ");
+  $("hdr-stats").textContent =
+    "全 " + st.total + " 件 (" + per + ") / 詳細収集済み " + st.enriched + " 件";
+}
+
+/* ---- タブ切り替え ---- */
+
+function switchTab(tab) {
+  state.tab = tab;
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  }
+  for (const page of document.querySelectorAll(".tab-page")) {
+    page.hidden = page.id !== "tab-" + tab;
+  }
+  if (tab === "list") renderList();
+  else if (tab === "shelves") renderShelves();
+  else if (tab === "tags") renderTags();
+  else if (tab === "authors") renderAuthors();
+  else if (tab === "dupes") renderDupes();
+  else if (tab === "data") renderData();
+}
+
+/* ---- 一覧 ---- */
+
+function setSelectOptions(select, values, allLabel, current) {
+  select.innerHTML = "";
+  select.appendChild(el("option", { value: "" }, allLabel));
+  for (const v of values) {
+    const opt = el(
+      "option",
+      { value: typeof v === "object" ? v.value : v },
+      typeof v === "object" ? v.label : v
+    );
+    select.appendChild(opt);
+  }
+  select.value = current || "";
+}
+
+async function buildFilterOptions() {
+  const [categories, creators, years, tax, shelves] = await Promise.all([
+    store.facetValues("category"),
+    store.facetValues("creator"),
+    store.purchaseYears(),
+    store.taxonomy(),
+    store.listShelves(),
+  ]);
+  const f = state.filters;
+  setSelectOptions(
+    $("f-source"),
+    model.SOURCES.map((s) => ({ value: s, label: sourceLabel(s) })),
+    "全ソース",
+    f.source
+  );
+  setSelectOptions($("f-category"), categories, "全種別", f.category);
+  setSelectOptions($("f-creator"), creators, "全著者・サークル", f.creator);
+  setSelectOptions($("f-year"), years, "全購入年", f.year);
+  setSelectOptions(
+    $("f-read_status"),
+    model.READ_STATUSES,
+    "全既読状態",
+    f.read_status
+  );
+  setSelectOptions(
+    $("f-user_tag"),
+    tax.user_tags.map(([t]) => t),
+    "自分のタグなし",
+    f.user_tag
+  );
+  setSelectOptions(
+    $("f-meta_tag"),
+    tax.meta_tags.map(([t]) => t),
+    "公式タグなし",
+    f.meta_tag
+  );
+  setSelectOptions(
+    $("f-shelf"),
+    shelves.map((s) => ({ value: String(s.id), label: s.name })),
+    "本棚で絞らない",
+    f.shelf
+  );
+  setSelectOptions(
+    $("add-to-shelf"),
+    shelves.map((s) => ({ value: String(s.id), label: s.name })),
+    "追加先の本棚"
+  );
+}
+
+function readFilterForm() {
+  state.filters = {
+    q: $("f-q").value.trim(),
+    source: $("f-source").value,
+    category: $("f-category").value,
+    creator: $("f-creator").value,
+    year: $("f-year").value,
+    read_status: $("f-read_status").value,
+    user_tag: $("f-user_tag").value,
+    meta_tag: $("f-meta_tag").value,
+    enriched: $("f-enriched").value,
+    shelf: $("f-shelf").value,
+  };
+}
+
+function writeFilterForm() {
+  const f = state.filters;
+  $("f-q").value = f.q || "";
+  $("f-enriched").value = f.enriched || "";
+  // select 群は buildFilterOptions が現在の値で再構築する
+}
+
+function coverImg(work, cls) {
+  if (!work.cover_url) {
+    return el("img", { class: cls || "cover", alt: "", referrerpolicy: "no-referrer" });
+  }
+  return el("img", {
+    class: cls || "cover",
+    src: work.cover_url,
+    alt: "",
+    loading: "lazy",
+    referrerpolicy: "no-referrer",
+  });
+}
+
+function badges(work) {
+  const out = [
+    el("span", { class: "badge" }, sourceLabel(work.source)),
+  ];
+  if (work.read_status && work.read_status !== "未読") {
+    out.push(el("span", { class: "badge read" }, work.read_status));
+  }
+  if (work.enriched_at) out.push(el("span", { class: "badge enriched" }, "詳細済"));
+  return out;
+}
+
+function metaLine(work) {
+  const parts = [];
+  if (work.creator) parts.push(work.creator);
+  if (work.category) parts.push(work.category);
+  // 購入日は空なら空のまま (取り込み日で代用表示しない)
+  parts.push("購入日 " + (work.purchase_date || "—"));
+  return parts.join(" / ");
+}
+
+function selectCheckbox(work) {
+  const cb = el("input", {
+    type: "checkbox",
+    class: "sel",
+    title: "選択",
+  });
+  cb.checked = state.selected.has(work.key);
+  cb.addEventListener("click", (ev) => ev.stopPropagation());
+  cb.addEventListener("change", () => {
+    if (cb.checked) state.selected.add(work.key);
+    else state.selected.delete(work.key);
+    updateSelCount();
+  });
+  return cb;
+}
+
+function workCard(work) {
+  const card = el(
+    "div",
+    { class: "card", onclick: () => openDetail(work.key) },
+    selectCheckbox(work),
+    coverImg(work),
+    el("div", { class: "ttl" }, work.title || "(タイトルなし)"),
+    el("div", { class: "meta" }, metaLine(work)),
+    el("div", { class: "meta" }, badges(work))
+  );
+  return card;
+}
+
+function workRow(work) {
+  return el(
+    "div",
+    { class: "row-item", onclick: () => openDetail(work.key) },
+    selectCheckbox(work),
+    coverImg(work),
+    el(
+      "div",
+      null,
+      el("div", { class: "ttl" }, work.title || "(タイトルなし)"),
+      el("div", { class: "meta" }, metaLine(work)),
+      el("div", { class: "meta" }, badges(work))
+    )
+  );
+}
+
+function updateSelCount() {
+  $("sel-count").textContent = "選択中 " + state.selected.size + " 件";
+}
+
+async function renderList() {
+  await buildFilterOptions();
+  writeFilterForm();
+  $("sort-key").value = state.sort;
+  $("sort-dir").value = state.direction;
+  $("view-mode").value = state.view;
+  $("page-size").value = String(state.pageSize);
+
+  const { works, total } = await store.listWorks(state.filters, {
+    sort: state.sort,
+    direction: state.direction,
+    limit: state.pageSize,
+    offset: (state.page - 1) * state.pageSize,
+  });
+  state.currentWorks = works;
+  state.total = total;
+  const pages = Math.max(1, Math.ceil(total / state.pageSize));
+  if (state.page > pages) state.page = pages;
+
+  const root = $("works");
+  root.innerHTML = "";
+  root.className = "works " + state.view;
+  if (!works.length) {
+    root.appendChild(el("p", { class: "note" }, "該当する作品がありません。"));
+  } else if (state.view === "list") {
+    for (const w of works) root.appendChild(workRow(w));
+  } else {
+    for (const w of works) root.appendChild(workCard(w));
+  }
+  $("result-count").textContent = "全 " + total + " 件";
+  $("page-info").textContent = state.page + " / " + pages + " ページ";
+  $("page-prev").disabled = state.page <= 1;
+  $("page-next").disabled = state.page >= pages;
+  updateSelCount();
+  refreshHeaderStats();
+}
+
+/* ---- 作品詳細 ---- */
+
+function kv(label, value) {
+  return el("div", null, el("strong", null, label + ": "), value == null || value === "" ? "—" : String(value));
+}
+
+async function openDetail(key) {
+  const work = await store.getWork(key);
+  if (!work) return;
+  const shelves = await store.listShelves();
+  const shelfNames = shelves
+    .filter((s) => work.shelf_ids.includes(s.id))
+    .map((s) => s.name);
+
+  const root = $("detail-root");
+  root.innerHTML = "";
+
+  const readBtn = work.detail_url
+    ? el(
+        "a",
+        {
+          class: "btn read",
+          href: work.detail_url,
+          target: "_blank",
+          rel: "noopener",
+        },
+        "読む (公式サイト)"
+      )
+    : null;
+
+  root.appendChild(el("h2", null, work.title || "(タイトルなし)"));
+  if (work.cover_url) {
+    root.appendChild(
+      el("img", {
+        class: "cover-lg",
+        src: work.cover_url,
+        alt: "",
+        referrerpolicy: "no-referrer",
+      })
+    );
+  }
+  const info = el(
+    "div",
+    { class: "kv" },
+    kv("著者・サークル", work.creator),
+    kv("ソース", sourceLabel(work.source)),
+    kv("種別", work.category),
+    kv("購入日", work.purchase_date),
+    kv("発売日", work.release_date),
+    kv("シリーズ", work.series),
+    kv("ページ数", work.page_count),
+    kv("既読状態", work.read_status),
+    kv("拡張メタ", work.enriched_at ? "収集済み (" + work.enriched_at + ")" : "未収集"),
+    kv("取り込み日", work.added_at || work.first_seen_at),
+    kv("自分のタグ", (work.user_tags || []).join(", ")),
+    kv("公式タグ", (work.meta_tags || []).join(", ")),
+    kv("所属する本棚", shelfNames.join(", ")),
+    kv("メモ", work.note)
+  );
+  root.appendChild(info);
+  if (readBtn) root.appendChild(el("p", null, readBtn));
+
+  root.appendChild(el("h2", null, "編集"));
+  root.appendChild(buildEditForm(work));
+  $("detail-overlay").hidden = false;
+}
+
+function textField(form, label, name, value, size) {
+  const input = el("input", { type: "text", name, value: value == null ? "" : String(value) });
+  if (size) input.size = size;
+  return el("p", null, el("label", { class: "f" }, label), input);
+}
+
+function buildEditForm(work) {
+  const form = el("form", null);
+  form.appendChild(textField(form, "タイトル", "title", work.title));
+  form.appendChild(textField(form, "著者・サークル", "creator", work.creator));
+  form.appendChild(textField(form, "種別", "category", work.category));
+  form.appendChild(textField(form, "購入日 (YYYY-MM-DD)", "purchase_date", work.purchase_date));
+  form.appendChild(textField(form, "表紙URL", "cover_url", work.cover_url));
+  form.appendChild(textField(form, "詳細URL", "detail_url", work.detail_url));
+
+  const readSel = el("select", { name: "read_status" });
+  for (const s of model.READ_STATUSES) {
+    const opt = el("option", { value: s }, s);
+    if (work.read_status === s) opt.selected = true;
+    readSel.appendChild(opt);
+  }
+  form.appendChild(el("p", null, el("label", { class: "f" }, "既読状態"), readSel));
+
+  const noteArea = el("textarea", { name: "note", rows: "3" }, work.note || "");
+  form.appendChild(el("p", null, el("label", { class: "f" }, "メモ"), noteArea));
+
+  form.appendChild(textField(form, "自分のタグ (カンマ区切り)", "user_tags", (work.user_tags || []).join(", ")));
+  form.appendChild(textField(form, "シリーズ", "series", work.series));
+  form.appendChild(textField(form, "発売日 (YYYY-MM-DD)", "release_date", work.release_date));
+  form.appendChild(textField(form, "ページ数", "page_count", work.page_count));
+  form.appendChild(textField(form, "公式タグ (カンマ区切り)", "meta_tags", (work.meta_tags || []).join(", ")));
+
+  const mark = el("input", { type: "checkbox", name: "mark_enriched", value: "1" });
+  form.appendChild(
+    el("p", null, el("label", null, mark, " 拡張メタ収集済みとして記録する"))
+  );
+  form.appendChild(el("button", { class: "btn", type: "submit" }, "保存する"));
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const fields = {};
+    for (const name of [
+      "title", "creator", "category", "purchase_date", "cover_url",
+      "detail_url", "read_status", "note", "series", "release_date",
+      "page_count",
+    ]) {
+      fields[name] = fd.get(name);
+    }
+    fields.user_tags = String(fd.get("user_tags") || "")
+      .split(",").map((t) => t.trim()).filter((t) => t);
+    fields.meta_tags = String(fd.get("meta_tags") || "")
+      .split(",").map((t) => t.trim()).filter((t) => t);
+    fields.mark_enriched = fd.get("mark_enriched") === "1";
+    await store.updateWork(work.key, fields);
+    flash("保存しました");
+    await openDetail(work.key);
+    if (state.tab === "list") renderList();
+    refreshHeaderStats();
+  });
+  return form;
+}
+
+function closeDetail() {
+  $("detail-overlay").hidden = true;
+}
+
+/* ---- 本棚 ---- */
+
+async function renderShelves() {
+  const root = $("shelves-root");
+  root.innerHTML = "";
+  if (state.shelfId != null) {
+    await renderShelfDetail(root, state.shelfId);
+    return;
+  }
+  root.appendChild(
+    el("p", { class: "note" },
+      "本棚の一覧です。本棚は蔵書一覧で作品を選択するか、絞り込み結果の全件から作れます。")
+  );
+  const shelves = await store.listShelves();
+  if (!shelves.length) {
+    root.appendChild(el("p", null, "まだ本棚がありません。"));
+    return;
+  }
+  const list = el("div", { class: "shelf-list" });
+  for (const s of shelves) {
+    list.appendChild(
+      el(
+        "button",
+        {
+          class: "shelf-item",
+          onclick: () => {
+            state.shelfId = s.id;
+            renderShelves();
+          },
+        },
+        s.name + " ",
+        el("span", { class: "cnt" }, "(" + s.count + " 件) " + (s.description || ""))
+      )
+    );
+  }
+  root.appendChild(list);
+}
+
+async function renderShelfDetail(root, shelfId) {
+  const shelves = await store.listShelves();
+  const shelf = shelves.find((s) => s.id === shelfId);
+  if (!shelf) {
+    state.shelfId = null;
+    renderShelves();
+    return;
+  }
+  const works = await store.shelfWorks(shelfId);
+
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn sub",
+      onclick: () => {
+        state.shelfId = null;
+        renderShelves();
+      },
+    }, "← 本棚一覧へ"))
+  );
+  root.appendChild(el("h2", null, shelf.name + " (" + works.length + " 件)"));
+  if (shelf.description) root.appendChild(el("p", { class: "note" }, shelf.description));
+
+  const grid = el("div", { class: "works grid" });
+  if (!works.length) {
+    grid.appendChild(el("p", { class: "note" }, "この本棚には作品がありません。"));
+  }
+  for (const w of works) {
+    const card = workCard(w);
+    card.appendChild(
+      el("p", null, el("button", {
+        class: "btn sub",
+        onclick: async (ev) => {
+          ev.stopPropagation();
+          await store.removeWorkFromShelf(shelfId, w.key);
+          flash("本棚から除去しました");
+          renderShelves();
+        },
+      }, "本棚から除去"))
+    );
+    grid.appendChild(card);
+  }
+  root.appendChild(grid);
+
+  // 名前・説明の変更
+  const nameInput = el("input", { type: "text", value: shelf.name });
+  const descInput = el("input", { type: "text", value: shelf.description || "" });
+  root.appendChild(el("h2", null, "本棚の編集"));
+  root.appendChild(
+    el("p", null,
+      el("label", null, "名前 ", nameInput),
+      " ",
+      el("label", null, "説明 ", descInput),
+      " ",
+      el("button", {
+        class: "btn",
+        onclick: async () => {
+          await store.updateShelf(shelfId, nameInput.value.trim() || shelf.name, descInput.value);
+          flash("本棚を更新しました");
+          renderShelves();
+        },
+      }, "保存する")
+    )
+  );
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn sub",
+      onclick: async () => {
+        if (!confirm("本棚「" + shelf.name + "」を削除しますか？ (作品自体は消えません)")) return;
+        await store.deleteShelf(shelfId);
+        state.shelfId = null;
+        flash("本棚を削除しました");
+        renderShelves();
+      },
+    }, "この本棚を削除する"))
+  );
+}
+
+/* ---- タグ / 作者 / 重複 ---- */
+
+function gotoListWith(patch) {
+  state.filters = { ...model.emptyFilters(), ...patch };
+  state.page = 1;
+  savePrefs();
+  switchTab("list");
+}
+
+async function renderTags() {
+  const tax = await store.taxonomy();
+  const fill = (rootId, items, kind) => {
+    const root = $(rootId);
+    root.innerHTML = "";
+    if (!items.length) {
+      root.appendChild(el("span", { class: "note" }, "ありません"));
+      return;
+    }
+    for (const [tag, count] of items) {
+      root.appendChild(
+        el(
+          "button",
+          {
+            class: "tag-item",
+            onclick: () =>
+              gotoListWith(kind === "user" ? { user_tag: tag } : { meta_tag: tag }),
+          },
+          tag + " ",
+          el("span", { class: "cnt" }, "(" + count + ")")
+        )
+      );
+    }
+  };
+  fill("user-tags", tax.user_tags, "user");
+  fill("meta-tags", tax.meta_tags, "meta");
+}
+
+async function renderAuthors() {
+  const tax = await store.taxonomy();
+  const root = $("authors-root");
+  root.innerHTML = "";
+  if (!tax.authors.length) {
+    root.appendChild(el("p", null, "著者・サークルがありません。"));
+    return;
+  }
+  const list = el("div", { class: "author-list" });
+  for (const a of tax.authors) {
+    const per = Object.entries(a.per_source)
+      .map(([s, n]) => sourceLabel(s) + " " + n)
+      .join(" / ");
+    list.appendChild(
+      el(
+        "button",
+        {
+          class: "author-item",
+          onclick: () => gotoListWith({ creator: a.creator }),
+        },
+        a.creator + " ",
+        el("span", { class: "cnt" }, "(" + a.count + " 件: " + per + ")")
+      )
+    );
+  }
+  root.appendChild(list);
+}
+
+async function renderDupes() {
+  const groups = await store.findDuplicates();
+  const root = $("dupes-root");
+  root.innerHTML = "";
+  root.appendChild(
+    el("p", { class: "note" },
+      "タイトル + 著者・サークルの正規化キーで、複数ソースに所蔵している可能性のある作品を表示します。レコード自体はソース別に保持されます。")
+  );
+  if (!groups.length) {
+    root.appendChild(el("p", null, "重複候補はありません。"));
+    return;
+  }
+  for (const group of groups) {
+    const box = el("div", { class: "dupe-group" });
+    for (const w of group) {
+      box.appendChild(
+        el(
+          "div",
+          { class: "dupe-item", onclick: () => openDetail(w.key) },
+          coverImg(w),
+          el(
+            "div",
+            null,
+            el("div", { class: "ttl" }, w.title || "(タイトルなし)"),
+            el("div", { class: "meta" }, metaLine(w))
+          )
+        )
+      );
+    }
+    root.appendChild(box);
+  }
+}
+
+/* ---- データ・設定 ---- */
+
+const RUN_KIND_LABELS = {
+  import: "取り込み完了",
+  refresh_request: "再取得依頼",
+  enrichment_request: "拡張メタ収集依頼",
+  enrichment: "拡張メタ適用",
+};
+
+async function syncStatus() {
+  const runs = await store.listSyncRuns(200);
+  const lastImport = runs.find((r) => r.kind === "import") || null;
+  const pending =
+    runs.find(
+      (r) =>
+        (r.kind === "refresh_request" || r.kind === "enrichment_request") &&
+        (!lastImport || r.id > lastImport.id)
+    ) || null;
+  return { pending, lastImport };
+}
+
+async function renderData() {
+  const st = await store.stats();
+  $("data-stats").textContent =
+    "現在の蔵書: 全 " + st.total + " 件 / 拡張メタ収集済み " + st.enriched + " 件";
+
+  const { pending, lastImport } = await syncStatus();
+  const box = $("sync-status");
+  box.innerHTML = "";
+  if (pending) {
+    const label = pending.kind === "refresh_request" ? "再取得" : "拡張メタ収集";
+    box.appendChild(
+      el("div", { class: "flash warn" },
+        el("strong", null, "取得中: "),
+        label + "の依頼が " + pending.created_at + " に記録されています。" +
+          "コレクターの実行と取り込みが完了するまでこの表示になります。")
+    );
+  } else if (lastImport) {
+    box.appendChild(
+      el("div", { class: "flash" },
+        el("strong", null, "最終取得: "),
+        lastImport.created_at + " 完了 (追加 " + lastImport.added +
+          " 件 / 更新 " + lastImport.updated + " 件)")
+    );
+  } else {
+    box.appendChild(
+      el("div", { class: "flash" }, el("strong", null, "最終取得: "),
+        "まだ取得・取り込みが完了していません。")
+    );
+  }
+
+  await renderEnrichPanel();
+
+  const runs = await store.listSyncRuns(30);
+  const root = $("sync-runs");
+  root.innerHTML = "";
+  if (!runs.length) {
+    root.appendChild(el("p", { class: "note" }, "履歴はまだありません。"));
+    return;
+  }
+  const table = el("table", { class: "runs" });
+  table.appendChild(
+    el("tr", null,
+      el("th", null, "日時"), el("th", null, "種別"), el("th", null, "ソース"),
+      el("th", null, "結果"), el("th", null, "メモ"))
+  );
+  for (const r of runs) {
+    table.appendChild(
+      el("tr", null,
+        el("td", null, r.created_at),
+        el("td", null, RUN_KIND_LABELS[r.kind] || r.kind),
+        el("td", null, r.source || ""),
+        el("td", null, "追加 " + r.added + " / 更新 " + r.updated),
+        el("td", null, r.note || ""))
+    );
+  }
+  root.appendChild(table);
+}
+
+async function renderEnrichPanel() {
+  const root = $("enrich-panel");
+  root.innerHTML = "";
+  const settings = await enrichLib.loadSettings(chrome.storage.local);
+  const queue = await store.enrichQueueStats();
+
+  const box = el("div", { class: "enrich-box" });
+  box.appendChild(
+    el("div", null,
+      "未収集 " + queue.unenriched + " 件 / 本日 " + settings.doneToday +
+      " 件収集 (上限 " + settings.dailyMax + " 件) / 対象外 (販売停止等) " +
+      queue.gave_up + " 件")
+  );
+  if (settings.suspended) {
+    box.appendChild(
+      el("div", null,
+        el("strong", null, "中断中: "),
+        (settings.suspendReason || "") + " (" + (settings.suspendedAt || "") + ")")
+    );
+  }
+  if (settings.lastMessage) {
+    box.appendChild(el("div", { class: "note" }, "最終メッセージ: " + settings.lastMessage));
+  }
+
+  const enabledCb = el("input", { type: "checkbox" });
+  enabledCb.checked = !!settings.enabled;
+  const maxInput = el("input", {
+    type: "text",
+    value: String(settings.dailyMax),
+    size: "5",
+  });
+  box.appendChild(
+    el("p", null,
+      el("label", null, enabledCb, " 自動収集を有効にする"),
+      " 1日の上限 ",
+      maxInput,
+      " 件 ",
+      el("button", {
+        class: "btn sub",
+        onclick: async () => {
+          const s = await enrichLib.loadSettings(chrome.storage.local);
+          s.enabled = enabledCb.checked;
+          const max = parseInt(maxInput.value, 10);
+          if (!Number.isNaN(max) && max > 0) s.dailyMax = max;
+          await enrichLib.saveSettings(chrome.storage.local, s);
+          flash("詳細収集の設定を保存しました");
+          renderEnrichPanel();
+        },
+      }, "設定を保存")
+    )
+  );
+
+  const buttons = el("p", null);
+  buttons.appendChild(
+    el("button", {
+      class: "btn sub",
+      onclick: async () => {
+        await chrome.runtime.sendMessage({ type: "LC_ENRICH_RUN_NOW" });
+        flash("詳細収集を1件実行しました (結果はこの欄の最終メッセージに出ます)");
+        setTimeout(renderEnrichPanel, 1500);
+      },
+    }, "今すぐ1件収集する")
+  );
+  if (settings.suspended) {
+    buttons.appendChild(document.createTextNode(" "));
+    buttons.appendChild(
+      el("button", {
+        class: "btn",
+        onclick: async () => {
+          await chrome.runtime.sendMessage({ type: "LC_ENRICH_RESUME" });
+          flash("詳細収集を再開しました");
+          setTimeout(renderEnrichPanel, 800);
+        },
+      }, "収集を再開する")
+    );
+  }
+  box.appendChild(buttons);
+  root.appendChild(box);
+}
+
+/* ---- データタブの操作 ---- */
+
+function initDataActions() {
+  $("import-run").addEventListener("click", async () => {
+    const file = $("import-file").files[0];
+    let text = $("import-text").value;
+    if (file) text = await file.text();
+    if (!text || !text.trim()) {
+      flash("取り込むデータがありません", true);
+      return;
+    }
+    let format = $("import-format").value;
+    if (format === "auto") {
+      const name = file ? file.name.toLowerCase() : "";
+      format =
+        name.endsWith(".json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("[")
+          ? "json"
+          : "csv";
+    }
+    try {
+      const result =
+        format === "json"
+          ? await store.importJsonText(text, $("import-note").value)
+          : await store.importCsvText(text, $("import-note").value);
+      flash(
+        "取り込み完了: 追加 " + result.added + " / 更新 " + result.updated +
+          " / スキップ " + result.skipped
+      );
+      renderData();
+      refreshHeaderStats();
+    } catch (e) {
+      flash("取り込みに失敗しました: " + e.message, true);
+    }
+  });
+
+  $("export-json").addEventListener("click", async () => {
+    downloadText(
+      "library-export-" + todayStamp() + ".json",
+      await store.exportJson(),
+      "application/json;charset=utf-8"
+    );
+  });
+  $("export-csv").addEventListener("click", async () => {
+    downloadText(
+      "library-export-" + todayStamp() + ".csv",
+      await store.exportCsv(),
+      "text/csv;charset=utf-8"
+    );
+  });
+
+  $("req-refresh").addEventListener("click", async () => {
+    await store.recordSyncRun("refresh_request", { note: "アプリから依頼" });
+    flash("再取得依頼を記録しました");
+    renderData();
+  });
+  $("req-enrich").addEventListener("click", async () => {
+    await store.recordSyncRun("enrichment_request", { note: "アプリから依頼" });
+    flash("拡張メタ収集依頼を記録しました");
+    renderData();
+  });
+
+  $("enrich-apply").addEventListener("click", async () => {
+    const text = $("enrich-text").value;
+    if (!text.trim()) {
+      flash("適用する JSON がありません", true);
+      return;
+    }
+    try {
+      const data = JSON.parse(text);
+      const entries = Array.isArray(data) ? data : data.items || data.works || [];
+      const result = await store.applyEnrichment(entries);
+      flash("拡張メタを適用しました: 適用 " + result.applied + " 件 / 対象なし " + result.missing + " 件");
+      renderData();
+      refreshHeaderStats();
+    } catch (e) {
+      flash("適用に失敗しました: " + e.message, true);
+    }
+  });
+}
+
+/* ---- 一覧タブの操作 ---- */
+
+function initListActions() {
+  $("filters").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    readFilterForm();
+    state.page = 1;
+    savePrefs();
+    renderList();
+  });
+  $("f-clear").addEventListener("click", () => {
+    state.filters = model.emptyFilters();
+    state.page = 1;
+    savePrefs();
+    renderList();
+  });
+  $("sort-key").addEventListener("change", () => {
+    state.sort = $("sort-key").value;
+    state.page = 1;
+    savePrefs();
+    renderList();
+  });
+  $("sort-dir").addEventListener("change", () => {
+    state.direction = $("sort-dir").value;
+    state.page = 1;
+    savePrefs();
+    renderList();
+  });
+  $("view-mode").addEventListener("change", () => {
+    state.view = $("view-mode").value;
+    savePrefs();
+    renderList();
+  });
+  $("page-size").addEventListener("change", () => {
+    state.pageSize = parseInt($("page-size").value, 10) || 48;
+    state.page = 1;
+    savePrefs();
+    renderList();
+  });
+  $("page-prev").addEventListener("click", () => {
+    if (state.page > 1) {
+      state.page -= 1;
+      renderList();
+    }
+  });
+  $("page-next").addEventListener("click", () => {
+    const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    if (state.page < pages) {
+      state.page += 1;
+      renderList();
+    }
+  });
+  $("sel-page").addEventListener("click", () => {
+    for (const w of state.currentWorks) state.selected.add(w.key);
+    renderList();
+  });
+  $("sel-clear").addEventListener("click", () => {
+    state.selected.clear();
+    renderList();
+  });
+  $("shelf-from-sel").addEventListener("click", async () => {
+    if (!state.selected.size) {
+      flash("作品が選択されていません", true);
+      return;
+    }
+    const name = $("new-shelf-name").value.trim() || "新しい本棚";
+    const id = await store.createShelf(name, "", Array.from(state.selected));
+    state.selected.clear();
+    flash("本棚「" + name + "」を作成しました");
+    state.shelfId = id;
+    switchTab("shelves");
+  });
+  $("shelf-add-sel").addEventListener("click", async () => {
+    const shelfId = parseInt($("add-to-shelf").value, 10);
+    if (!shelfId || !state.selected.size) {
+      flash("追加先の本棚と作品を選択してください", true);
+      return;
+    }
+    await store.addWorksToShelf(shelfId, Array.from(state.selected));
+    state.selected.clear();
+    flash("本棚へ追加しました");
+    renderList();
+  });
+  $("shelf-from-filter").addEventListener("click", async () => {
+    readFilterForm();
+    const { works, total } = await store.listWorks(state.filters, {});
+    if (!total) {
+      flash("絞り込み結果が0件です", true);
+      return;
+    }
+    const name = $("filter-shelf-name").value.trim() || "絞り込み結果";
+    const id = await store.createShelf(name, "", works.map((w) => w.key));
+    flash("絞り込み全件 (" + total + " 件) から本棚「" + name + "」を作成しました");
+    state.shelfId = id;
+    switchTab("shelves");
+  });
+}
+
+/* ---- 初期化 ---- */
+
+function init() {
+  loadPrefs();
+  $("f-q").value = state.filters.q || "";
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  }
+  $("detail-close").addEventListener("click", closeDetail);
+  $("detail-overlay").addEventListener("click", (ev) => {
+    if (ev.target === $("detail-overlay")) closeDetail();
+  });
+  initListActions();
+  initDataActions();
+  switchTab("list");
+}
+
+init();

@@ -165,10 +165,12 @@
       throw new C.StopError("作品が1件も取れませんでした。ページ構造が変わっている可能性があります。");
     }
     C.downloadCsv(SOURCE, list);
+    const imp = await C.importRows(list);
     const totalText = total ? " (総件数表示: " + total + "件)" : "";
     return (
       "完了: FANZAブックス " + list.length + "件を CSV に保存しました" + totalText +
-      "。件数が総件数表示と一致するか確認してください。購入日は一覧に無いため空欄です。"
+      "。件数が総件数表示と一致するか確認してください。購入日は一覧に無いため空欄です。" +
+      C.importSummary(imp)
     );
   }
 

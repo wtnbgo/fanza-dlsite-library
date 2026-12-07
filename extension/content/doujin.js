@@ -196,11 +196,13 @@
       throw new C.StopError("作品が1件も取れませんでした。左カラムの一覧が表示されているか確認してください。");
     }
     C.downloadCsv(SOURCE, list);
+    const imp = await C.importRows(list);
     const dates = list.map((r) => r.purchase_date).filter(Boolean).sort();
     const range = dates.length ? " (購入日: " + dates[dates.length - 1] + " 〜 " + dates[0] + ")" : "";
     return (
       "完了: FANZA同人 " + list.length + "件を CSV に保存しました" + range +
-      "。購入日の範囲が自分の蔵書の最古日まで届いているか確認してください。届いていない場合は部分取得として扱い、投入しないでください。"
+      "。購入日の範囲が自分の蔵書の最古日まで届いているか確認してください。届いていない場合は部分取得として扱い、投入しないでください。" +
+      C.importSummary(imp)
     );
   }
 

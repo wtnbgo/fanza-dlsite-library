@@ -179,7 +179,7 @@
     }
   }
 
-  function finish(job) {
+  async function finish(job) {
     const list = Object.values(job.rows || {});
     saveJob(null);
     if (list.length === 0) {
@@ -189,13 +189,15 @@
       return;
     }
     C.downloadCsv(SOURCE, list);
+    const imp = await C.importRows(list);
     const c = job.counts || {};
     const summary =
       "完了: DLsite Play " + list.length + "件を CSV に保存しました" +
       " (book " + (c.book || 0) + " / game " + (c.game || 0) +
       " / music " + (c.music || 0) + " / video " + (c.video || 0) + ")" +
       "。Play 画面のカテゴリ別表示件数と、合計・内訳が一致するか確認してください。" +
-      "一致しない場合は部分取得として扱い、投入しないでください。";
+      "一致しない場合は部分取得として扱い、投入しないでください。" +
+      C.importSummary(imp);
     C.finishOverlay(summary, false);
     C.saveResult({ source: SOURCE, ok: true, summary, finishedAt: new Date().toLocaleString("ja-JP") });
   }

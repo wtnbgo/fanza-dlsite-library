@@ -1,0 +1,273 @@
+"use strict";
+/*
+ * extension/lib/store.js + model.js のデータ層テスト (Node)。
+ *
+ * インメモリ backend を使い、実データ (data/library_export_for_pc.json、
+ * git 管理外) の import・再 import でのユーザー状態保持・本棚復元・
+ * added_at (取り込み日) の意味論・詳細収集キューを検証する。
+ * 実データが無い環境ではそのテストをスキップする。
+ *
+ * 実行 (リポジトリのルートから):
+ *   node --test tests/extension/test_parse.js tests/extension/test_store.js
+ */
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const model = require("../../extension/lib/model.js");
+const { createStore } = require("../../extension/lib/store.js");
+const { createMemoryBackend } = require("./memory_backend.js");
+
+const EXPORT_JSON = path.join(
+  __dirname, "..", "..", "data", "library_export_for_pc.json"
+);
+
+function newStore() {
+  return createStore(createMemoryBackend());
+}
+
+function loadExport(t) {
+  if (!fs.existsSync(EXPORT_JSON)) {
+    t.skip("実データがありません: data/library_export_for_pc.json");
+    return null;
+  }
+  return fs.readFileSync(EXPORT_JSON, "utf-8");
+}
+
+test("実データ export の import: 全件と本棚が入る", async (t) => {
+  const text = loadExport(t);
+  if (text === null) return;
+  const data = JSON.parse(text);
+  const store = newStore();
+  const result = await store.importJsonText(text, "テスト");
+  assert.equal(result.skipped, 0);
+  assert.equal(result.added, data.works.length);
+
+  const st = await store.stats();
+  assert.equal(st.total, data.works.length);
+  const expectedPerSource = {};
+  for (const w of data.works) {
+    expectedPerSource[w.source] = (expectedPerSource[w.source] || 0) + 1;
+  }
+  assert.deepEqual(st.per_source, expectedPerSource);
+
+  const shelves = await store.listShelves();
+  assert.equal(shelves.length, data.shelves.length);
+  assert.equal(shelves[0].name, data.shelves[0].name);
+  assert.equal(shelves[0].count, data.shelves[0].work_keys.length);
+  const members = await store.shelfWorks(shelves[0].id);
+  assert.equal(members.length, data.shelves[0].work_keys.length);
+
+  // added_at は移行元 export の first_seen_at を引き継ぐ
+  const sample = data.works[0];
+  const work = await store.getWorkBySourceId(sample.source, sample.work_id);
+  assert.equal(work.added_at, sample.first_seen_at);
+  assert.equal(work.first_seen_at, sample.first_seen_at);
+});
+
+test("再 import でユーザー状態と added_at が保持される", async (t) => {
+  const text = loadExport(t);
+  if (text === null) return;
+  const data = JSON.parse(text);
+  const store = newStore();
+  await store.importJsonText(text);
+
+  const sample = data.works.find((w) => w.source === "fanza_doujin");
+  const key = model.workKey(sample.source, sample.work_id);
+  await store.setUserTags(key, ["お気に入り", "再読"]);
+  await store.updateWork(key, { read_status: "読了", note: "メモです" });
+  const before = await store.getWork(key);
+
+  const result = await store.importJsonText(text, "再取り込み");
+  assert.equal(result.added, 0);
+  assert.equal(result.updated, data.works.length);
+
+  const after = await store.getWork(key);
+  assert.deepEqual(after.user_tags, ["お気に入り", "再読"]);
+  assert.equal(after.read_status, "読了");
+  assert.equal(after.note, "メモです");
+  assert.equal(after.added_at, before.added_at);
+  assert.equal(after.first_seen_at, before.first_seen_at);
+  // 本棚所属も保持される
+  assert.deepEqual(after.shelf_ids.slice().sort(), before.shelf_ids.slice().sort());
+});
+
+test("詳細収集で埋めたブックス購入日は目録の再 import で消えない", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b000test00001",
+      title: "テスト作品",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "https://book.dmm.co.jp/product/1/b000test00001/",
+    },
+  ]);
+  const key = model.workKey("fanza_books", "b000test00001");
+  let work = await store.getWork(key);
+  assert.equal(work.purchase_date, null);
+
+  await store.applyEnrichment([
+    { source: "fanza_books", work_id: "b000test00001", purchase_date: "2026-01-15" },
+  ]);
+  work = await store.getWork(key);
+  assert.equal(work.purchase_date, "2026-01-15");
+
+  // 目録の再取り込み (購入日は空) でも消えない
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b000test00001",
+      title: "テスト作品",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "",
+      cover_url: "",
+      detail_url: "https://book.dmm.co.jp/product/1/b000test00001/",
+    },
+  ]);
+  work = await store.getWork(key);
+  assert.equal(work.purchase_date, "2026-01-15");
+});
+
+test("added_at: 初回 import で付き、再 import で上書きされない", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ999999", title: "A", creator: "", category: "book", purchase_date: "2020-05-01" },
+  ]);
+  const key = model.workKey("dlsite", "RJ999999");
+  const first = await store.getWork(key);
+  assert.ok(first.added_at);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ999999", title: "A2", creator: "", category: "book", purchase_date: "2020-05-01", added_at: "1999-01-01T00:00:00+0900" },
+  ]);
+  const second = await store.getWork(key);
+  assert.equal(second.added_at, first.added_at);
+  assert.equal(second.title, "A2"); // 目録項目は更新される
+});
+
+test("実効日ソート: 購入日なしは added_at の位置に並ぶ / 年フィルタは購入日のみ", async () => {
+  const store = newStore();
+  const rows = [
+    { source: "dlsite", work_id: "RJ000001", title: "A", creator: "", category: "", purchase_date: "2026-01-01", added_at: "2026-02-01T00:00:00+0900" },
+    { source: "dlsite", work_id: "RJ000002", title: "B", creator: "", category: "", purchase_date: "", added_at: "2026-06-01T00:00:00+0900" },
+    { source: "dlsite", work_id: "RJ000003", title: "C", creator: "", category: "", purchase_date: "2025-01-01", added_at: "2026-03-01T00:00:00+0900" },
+  ];
+  await store.importRows(rows);
+  const { works } = await store.listWorks({}, { sort: "purchase_date", direction: "desc" });
+  assert.deepEqual(works.map((w) => w.title), ["B", "A", "C"]);
+  // 購入年フィルタは purchase_date のみ対象 (B は取り込み年が 2026 でも入らない)
+  const filtered = await store.listWorks({ year: "2026" }, {});
+  assert.deepEqual(filtered.works.map((w) => w.title), ["A"]);
+});
+
+test("詳細収集キュー: 実効日順・失敗上限・結果適用", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_doujin", work_id: "d_000001", title: "古い", creator: "", category: "", purchase_date: "2020-01-01" },
+    { source: "fanza_doujin", work_id: "d_000002", title: "新しい", creator: "", category: "", purchase_date: "2026-01-01" },
+    { source: "fanza_books", work_id: "b0000000001", title: "購入日なし", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900", detail_url: "https://book.dmm.co.jp/product/1/b0000000001/" },
+  ]);
+  // 購入日が無い作品が、実効日 (取り込み日) で先頭に来る
+  const next = await store.nextEnrichWork();
+  assert.equal(next.work_id, "b0000000001");
+
+  // 失敗を重ねると gave_up になる
+  const key = next.key;
+  for (let i = 0; i < 4; i++) {
+    const r = await store.recordEnrichFailure(key, false);
+    assert.equal(r.gave_up, false);
+  }
+  const r5 = await store.recordEnrichFailure(key, false);
+  assert.equal(r5.gave_up, true);
+  const afterGiveUp = await store.nextEnrichWork();
+  assert.equal(afterGiveUp.work_id, "d_000002");
+
+  // 結果適用で enriched_at が付き、キューから外れる
+  await store.applyEnrichResult(afterGiveUp.key, {
+    release_date: "2025-12-01",
+    page_count: 120,
+    series: "シリーズ",
+    meta_tags: ["タグ1", "タグ2"],
+  });
+  const done = await store.getWork(afterGiveUp.key);
+  assert.ok(done.enriched_at);
+  assert.equal(done.release_date, "2025-12-01");
+  assert.equal(done.page_count, 120);
+  assert.deepEqual(done.meta_tags, ["タグ1", "タグ2"]);
+  const last = await store.nextEnrichWork();
+  assert.equal(last.work_id, "d_000001");
+
+  // 販売停止は即 gave_up
+  await store.recordEnrichFailure(last.key, true);
+  assert.equal(await store.nextEnrichWork(), null);
+});
+
+test("export の往復で件数と本棚が一致する", async (t) => {
+  const text = loadExport(t);
+  if (text === null) return;
+  const data = JSON.parse(text);
+  const store1 = newStore();
+  await store1.importJsonText(text);
+  const exported = await store1.exportJson();
+  const parsed = JSON.parse(exported);
+  assert.equal(parsed.format, "fanza-dlsite-library/1");
+  assert.equal(parsed.works.length, data.works.length);
+  assert.equal(parsed.shelves.length, data.shelves.length);
+  assert.equal(parsed.shelves[0].work_keys.length, data.shelves[0].work_keys.length);
+
+  const store2 = newStore();
+  await store2.importJsonText(exported);
+  const st = await store2.stats();
+  assert.equal(st.total, data.works.length);
+  const shelves = await store2.listShelves();
+  assert.equal(shelves[0].count, data.shelves[0].work_keys.length);
+});
+
+test("CSV import (BOM・引用符) と CSV export", async () => {
+  const store = newStore();
+  const csv =
+    "﻿source,work_id,title,creator,category,purchase_date,cover_url,detail_url\r\n" +
+    'dlsite,RJ123456,"タイトル, カンマ含む","サークル""引用符""",book,2026-01-02,,https://play.dlsite.com/work/RJ123456\r\n' +
+    "fanza_books,b123abc456,本,作者,コミック,,,\r\n";
+  const result = await store.importCsvText(csv);
+  assert.deepEqual(result, { added: 2, updated: 0, skipped: 0 });
+  const work = await store.getWorkBySourceId("dlsite", "RJ123456");
+  assert.equal(work.title, "タイトル, カンマ含む");
+  assert.equal(work.creator, 'サークル"引用符"');
+  const out = await store.exportCsv();
+  assert.ok(out.startsWith("source,work_id,title,creator,category,purchase_date,cover_url,detail_url,series,release_date,meta_tags"));
+  assert.ok(out.includes("RJ123456"));
+});
+
+test("重複検出: 同一タイトル+作者がグループになる", async (t) => {
+  const text = loadExport(t);
+  if (text === null) return;
+  const store = newStore();
+  await store.importJsonText(text);
+  const groups = await store.findDuplicates();
+  assert.ok(groups.length >= 1);
+  for (const g of groups) assert.ok(g.length >= 2);
+});
+
+test("URL 検証: https 以外とセッション系パラメータは除去される", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "dlsite",
+      work_id: "RJ111111",
+      title: "X",
+      creator: "",
+      category: "",
+      cover_url: "javascript:alert(1)",
+      detail_url: "https://play.dlsite.com/work/RJ111111?session=abc&foo=1#frag",
+    },
+  ]);
+  const work = await store.getWorkBySourceId("dlsite", "RJ111111");
+  assert.equal(work.cover_url, null);
+  assert.equal(work.detail_url, "https://play.dlsite.com/work/RJ111111?foo=1");
+});

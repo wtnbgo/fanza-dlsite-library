@@ -37,7 +37,32 @@ function showResult(result) {
   el.appendChild(body);
 }
 
+async function showOverview() {
+  const el = document.getElementById("overview");
+  if (!el) return;
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: "LC_GET_OVERVIEW" });
+    if (resp && resp.ok && resp.stats) {
+      const per = resp.stats.per_source || {};
+      const parts = Object.keys(per).map((k) => k + " " + per[k] + "件");
+      el.textContent =
+        "内蔵アプリの蔵書: 全 " + resp.stats.total + "件" +
+        (parts.length ? " (" + parts.join(" / ") + ")" : "") +
+        " / 詳細収集済み " + resp.stats.enriched + "件";
+    }
+  } catch (e) {
+    /* サービスワーカーが応答しない場合は表示しない */
+  }
+}
+
 async function init() {
+  const openBtn = document.getElementById("open-app");
+  if (openBtn) {
+    openBtn.addEventListener("click", () => {
+      chrome.tabs.create({ url: chrome.runtime.getURL("app/library.html") });
+    });
+  }
+  showOverview();
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const tab = tabs && tabs[0];
   if (tab) {

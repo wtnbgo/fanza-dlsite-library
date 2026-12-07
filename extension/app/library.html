@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>統合蔵書ライブラリ</title>
+<link rel="stylesheet" href="library.css">
+</head>
+<body>
+<header>
+  <h1>統合蔵書ライブラリ</h1>
+  <div id="hdr-stats" class="hdr-stats"></div>
+  <nav id="tabs">
+    <button data-tab="list" class="tab-btn">一覧</button>
+    <button data-tab="shelves" class="tab-btn">本棚</button>
+    <button data-tab="tags" class="tab-btn">タグ</button>
+    <button data-tab="authors" class="tab-btn">作者</button>
+    <button data-tab="dupes" class="tab-btn">重複</button>
+    <button data-tab="data" class="tab-btn">データ・設定</button>
+    <button data-tab="help" class="tab-btn">ヘルプ</button>
+  </nav>
+</header>
+
+<div id="flash" class="flash" hidden></div>
+
+<main>
+  <!-- 一覧 -->
+  <section id="tab-list" class="tab-page">
+    <form id="filters" class="filters">
+      <label>キーワード <input type="text" id="f-q" placeholder="タイトル / 著者・サークル"></label>
+      <label>ソース <select id="f-source"></select></label>
+      <label>種別 <select id="f-category"></select></label>
+      <label>著者・サークル <select id="f-creator"></select></label>
+      <label>購入年 <select id="f-year"></select></label>
+      <label>既読 <select id="f-read_status"></select></label>
+      <label>自分のタグ <select id="f-user_tag"></select></label>
+      <label>公式タグ <select id="f-meta_tag"></select></label>
+      <label>詳細収集 <select id="f-enriched">
+        <option value="">すべて</option>
+        <option value="yes">収集済み</option>
+        <option value="no">未収集</option>
+      </select></label>
+      <label>本棚 <select id="f-shelf"></select></label>
+      <button type="submit" class="btn">絞り込む</button>
+      <button type="button" id="f-clear" class="btn sub">条件をクリア</button>
+    </form>
+
+    <div class="toolbar">
+      <label>並び替え
+        <select id="sort-key">
+          <option value="purchase_date">購入日</option>
+          <option value="title">タイトル</option>
+          <option value="creator">著者・サークル</option>
+          <option value="release_date">発売日</option>
+          <option value="added_date">追加日</option>
+        </select>
+        <select id="sort-dir">
+          <option value="desc">降順</option>
+          <option value="asc">昇順</option>
+        </select>
+      </label>
+      <label>表示
+        <select id="view-mode">
+          <option value="grid">グリッド</option>
+          <option value="dense">密グリッド</option>
+          <option value="list">リスト</option>
+        </select>
+      </label>
+      <label>件数
+        <select id="page-size">
+          <option value="24">24</option>
+          <option value="48">48</option>
+          <option value="96">96</option>
+        </select>
+      </label>
+      <span id="result-count" class="result-count"></span>
+    </div>
+
+    <div class="bulkbar">
+      <span id="sel-count">選択中 0 件</span>
+      <button type="button" id="sel-page" class="btn sub">このページを全選択</button>
+      <button type="button" id="sel-clear" class="btn sub">選択をクリア</button>
+      <input type="text" id="new-shelf-name" placeholder="新しい本棚の名前">
+      <button type="button" id="shelf-from-sel" class="btn">選択から本棚を作成</button>
+      <select id="add-to-shelf"></select>
+      <button type="button" id="shelf-add-sel" class="btn sub">選択を本棚へ追加</button>
+      <input type="text" id="filter-shelf-name" placeholder="絞り込み結果の本棚名">
+      <button type="button" id="shelf-from-filter" class="btn sub">絞り込み全件から本棚を作成</button>
+    </div>
+
+    <div id="works" class="works"></div>
+
+    <div class="pager">
+      <button type="button" id="page-prev" class="btn sub">前へ</button>
+      <span id="page-info"></span>
+      <button type="button" id="page-next" class="btn sub">次へ</button>
+    </div>
+  </section>
+
+  <!-- 本棚 -->
+  <section id="tab-shelves" class="tab-page" hidden>
+    <div id="shelves-root"></div>
+  </section>
+
+  <!-- タグ -->
+  <section id="tab-tags" class="tab-page" hidden>
+    <h2>自分のタグ</h2>
+    <div id="user-tags" class="tag-list"></div>
+    <h2>公式タグ (拡張メタ)</h2>
+    <div id="meta-tags" class="tag-list"></div>
+  </section>
+
+  <!-- 作者 -->
+  <section id="tab-authors" class="tab-page" hidden>
+    <div id="authors-root"></div>
+  </section>
+
+  <!-- 重複 -->
+  <section id="tab-dupes" class="tab-page" hidden>
+    <div id="dupes-root"></div>
+  </section>
+
+  <!-- データ・設定 -->
+  <section id="tab-data" class="tab-page" hidden>
+    <div id="sync-status"></div>
+    <p id="data-stats"></p>
+
+    <h2>import (取り込み)</h2>
+    <p class="note">コレクターの CSV、または export した JSON を取り込みます。(ソース, ID) で
+      上書き統合され、既読状態・メモ・自分のタグ・本棚所属は保持されます。
+      ペイロードに無い作品は削除されません。</p>
+    <p><input type="file" id="import-file" accept=".csv,.json"></p>
+    <p>または貼り付け:<br><textarea id="import-text" rows="6" cols="80"></textarea></p>
+    <p>
+      <label>形式 <select id="import-format">
+        <option value="auto">自動判定</option>
+        <option value="csv">CSV</option>
+        <option value="json">JSON</option>
+      </select></label>
+      <input type="text" id="import-note" placeholder="メモ (例: 週次再取得)">
+      <button type="button" id="import-run" class="btn">取り込む</button>
+    </p>
+
+    <h2>export (書き出し)</h2>
+    <p class="note">バックアップ・移行用に全データを書き出します。データはこの Chrome
+      プロファイルの中 (IndexedDB) にだけあるため、定期的な export がバックアップになります。</p>
+    <p>
+      <button type="button" id="export-json" class="btn">JSON で書き出す</button>
+      <button type="button" id="export-csv" class="btn sub">CSV で書き出す</button>
+    </p>
+
+    <h2>詳細収集 (公開ページからの自動収集)</h2>
+    <div id="enrich-panel"></div>
+
+    <h2>拡張メタの適用</h2>
+    <p class="note">収集済みの拡張メタ (JSON) をまとめて適用します。形式:
+      <code>[{"source": "fanza_doujin", "work_id": "d_XXXXXX", "series": "…",
+      "release_date": "YYYY-MM-DD", "meta_tags": ["…"], "extra": {"ページ数": "123"}}]</code></p>
+    <p><textarea id="enrich-text" rows="5" cols="80"></textarea></p>
+    <p><button type="button" id="enrich-apply" class="btn sub">適用する</button></p>
+
+    <h2>依頼</h2>
+    <p class="note">再取得・拡張メタ収集の依頼を記録します。記録されてから次の取り込みが
+      完了するまで、上部に「取得中」と表示されます。</p>
+    <p>
+      <button type="button" id="req-refresh" class="btn sub">再取得を依頼する</button>
+      <button type="button" id="req-enrich" class="btn sub">拡張メタ収集を依頼する</button>
+    </p>
+
+    <h2>同期履歴</h2>
+    <div id="sync-runs"></div>
+  </section>
+
+  <!-- ヘルプ -->
+  <section id="tab-help" class="tab-page" hidden>
+    <h2>このアプリについて</h2>
+    <p>FANZAブックス / FANZA同人 / DLsite の購入作品の目録を統合管理するための
+      アプリです。閲覧そのものは各公式サイトで行い、ここでは目録と整理だけを
+      扱います (本文データや DRM には触れません)。</p>
+    <h2>データの置き場所</h2>
+    <p>蔵書データはこの Chrome プロファイル内の IndexedDB に保存されます。
+      他のブラウザや端末からは見えません。バックアップは「データ・設定」の
+      export (JSON) を使ってください。移行時は新しい環境で同じ JSON を
+      import します。</p>
+    <h2>目録の集め方</h2>
+    <p>各サイトの購入一覧ページを開き、拡張機能のポップアップから収集を
+      開始します。取れた目録は自動でこのアプリに取り込まれ、あわせて
+      CSV もダウンロードされます (CSV は他の実装への取り込みにも使えます)。</p>
+    <h2>詳細収集 (拡張メタ)</h2>
+    <p>作品の詳細情報 (発売日・ページ数・シリーズ・公式タグ) は、ログイン不要の
+      公開ページから少しずつ自動で集めます (1分に1件まで、1日の上限つき)。
+      403 / 429・ログイン壁・CAPTCHA を検出したら自動で中断し、
+      「データ・設定」から手動で再開するまで止まります。
+      FANZAブックスの購入日はログイン時のページにしか出ないため、
+      この自動収集では埋まりません (目録側の収集で入る項目です)。</p>
+    <h2>購入日が無い作品の並び順</h2>
+    <p>購入日が取れない作品は、購入日ソートでは「取り込み日」で代用して
+      並べます (購入日が新しい順の位置づけが崩れないようにするため)。
+      画面の購入日表示は空のままです。購入年フィルタは購入日だけを
+      対象にします。</p>
+    <h2>本棚</h2>
+    <p>一覧で作品を選択して本棚を作るか、絞り込み結果の全件から本棚を
+      作れます。本棚タブでは名前の変更・作品の除去・削除ができます。</p>
+  </section>
+</main>
+
+<!-- 作品詳細モーダル -->
+<div id="detail-overlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true">
+    <button type="button" id="detail-close" class="btn sub close-btn">閉じる</button>
+    <div id="detail-root"></div>
+  </div>
+</div>
+
+<script src="../lib/model.js"></script>
+<script src="../lib/store.js"></script>
+<script src="../lib/idb_backend.js"></script>
+<script src="../lib/enrich.js"></script>
+<script src="library.js"></script>
+</body>
+</html>
