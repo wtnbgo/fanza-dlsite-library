@@ -2,8 +2,11 @@
 /*
  * FANZAブックス (book.dmm.co.jp/shelf/) 収集
  *
- * 一覧は購入日の新しい順・番号式ページネーション。1ページ目を現在の DOM から、
- * 2ページ目以降を同一オリジンの fetch + DOMParser で辿る。
+ * 一覧は購入日の新しい順・20件/ページの番号式ページネーション。
+ * ページネーション UI には href が無く JS 駆動で遷移するため、href からは
+ * 次ページを辿れない。1ページ目を現在の DOM から取り、2ページ目以降は
+ * URL の page パラメータ (?page=N) を組み立てて同一オリジンの
+ * fetch + DOMParser で辿る。
  * 一覧で取れるのは表紙・タイトル・著者・商品リンクのみで、購入日は無いため空にする。
  * work_id は商品リンク /product/{数字}/{コード}/ のコード側。
  */
@@ -11,6 +14,7 @@
   const C = window.__lcCore;
   if (!C) return;
   const SOURCE = "fanza_books";
+  const PAGE_SIZE = 20; // 本棚は20件/ページ (総ページ数 = ceil(総件数 / 20))
 
   const PRODUCT_RE = /\/product\/\d+\/([a-z0-9]+)\//i;
 
@@ -95,72 +99,41 @@
     return m ? parseInt(m[1].replace(/,/g, ""), 10) : null;
   }
 
-  // 次ページへの URL を探す。見つからなければ null。
-  function findNextPageUrl(doc, currentUrl, visited) {
-    const cur = new URL(currentUrl);
-    const currentPage = parseInt(cur.searchParams.get("page") || "1", 10) || 1;
-    let maxPage = currentPage;
-    let plusOneUrl = null;
-
-    for (const a of doc.querySelectorAll("a[href]")) {
-      let u;
-      try {
-        u = new URL(a.getAttribute("href"), currentUrl);
-      } catch (e) {
-        continue;
-      }
-      if (u.origin !== cur.origin || u.pathname !== cur.pathname) continue;
-      const label = (a.textContent || "").trim();
-      if (a.getAttribute("rel") === "next" || /^(次へ|次ページ|›|»)/.test(label)) {
-        if (!visited.has(u.href)) return u.href;
-      }
-      const p = u.searchParams.get("page");
-      if (p !== null) {
-        const n = parseInt(p, 10);
-        if (!isNaN(n)) {
-          if (n > maxPage) maxPage = n;
-          if (n === currentPage + 1) plusOneUrl = u.href;
-        }
-      }
-    }
-    if (plusOneUrl && !visited.has(plusOneUrl)) return plusOneUrl;
-    // ページ番号リンクから総ページ数が分かり、まだ続きがある場合のみ組み立てる
-    if (maxPage > currentPage) {
-      const next = new URL(currentUrl);
-      next.searchParams.set("page", String(currentPage + 1));
-      if (!visited.has(next.href)) return next.href;
-    }
-    return null;
+  // 次ページの URL を組み立てる。ページネーション UI は href を持たない
+  // JS 駆動のため、現在の URL の page パラメータを付け替える
+  // (page 以外のクエリパラメータは保持する)。
+  function buildPageUrl(baseUrl, pageNum) {
+    const u = new URL(baseUrl);
+    u.searchParams.set("page", String(pageNum));
+    return u.href;
   }
 
   async function collect() {
     C.checkStopConditions(document, location.href);
     const rows = new Map();
-    const visited = new Set();
     const total = readTotal(document);
+    const expectedPages = total ? Math.ceil(total / PAGE_SIZE) : null;
+    // 想定ページ数 + 余裕分で打ち切る (総件数不明時は絶対上限のみ)
+    const pageCap = expectedPages ? Math.min(expectedPages + 5, 200) : 200;
 
-    let url = location.href;
-    let page = 0;
     let noGrowth = 0;
-    while (url) {
+    for (let page = 1; page <= pageCap; page += 1) {
       C.checkCancelled();
-      page += 1;
-      const doc = page === 1 ? document : await C.fetchPage(url);
-      visited.add(url);
+      const doc =
+        page === 1 ? document : await C.fetchPage(buildPageUrl(location.href, page));
       const before = rows.size;
       extractPage(doc, rows);
       noGrowth = rows.size === before ? noGrowth + 1 : 0;
       const totalText = total ? " / 全" + total + "件" : "";
       C.reportProgress(SOURCE, page + "ページ目を取得… 累計 " + rows.size + "件" + totalText, rows.size);
 
+      // 総件数に到達したら終了
       if (total && rows.size >= total) break;
-      // 新規が増えないページが2回続いたら構造変化とみて打ち切る (1回では判断しない)
+      // 新規が増えないページが2回続いたら打ち切る。想定最終ページ以降の
+      // 空ページでもこの条件で止まる。総件数不明時はこれが主たる終了条件で、
+      // 総件数既知で想定より早く増えなくなった場合は構造変化とみなす。
       if (page > 1 && noGrowth >= 2) break;
-      if (page >= 200) break; // 安全上限
-      const next = findNextPageUrl(doc, url, visited);
-      if (!next) break;
-      url = next;
-      await C.pace(600);
+      if (page < pageCap) await C.pace(600);
     }
 
     const list = Array.from(rows.values());
