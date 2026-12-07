@@ -16,8 +16,16 @@
  * 一覧で取れるのは表紙・タイトル・著者・商品リンクのみで、購入日は
  * 無いため空にする。work_id は商品リンク /product/{数字}/{コード}/
  * のコード側。抽出は「全○件」カウンタから辿れる所蔵グリッド内に
- * 限り、グリッド外の宣伝タイル (立ち読み等) は拾わない (グリッドを
- * 特定できない場合は文書全体にフォールバックする)。
+ * 限る (グリッドを特定できない場合は文書全体にフォールバックする)。
+ * さらに所蔵作品の確定にはカード内の所蔵マーカー (同じコードへの
+ * レビュー作成リンク /review/add/{code}/ か、#tab3 付き商品リンク)
+ * を必須とする。ページ下部の「最近チェックした作品」カルーセルの
+ * カードにはこのマーカーが無いため、未所蔵の宣伝タイルはもちろん、
+ * カルーセル側のカードは (所蔵作品のものでも) ここでは拾わない
+ * (グリッド側が文書順で先に来て拾う)。
+ * 著者はリンクではなくプレーンテキストで出るため、クラス名やリンク
+ * 先のヒューリスティクスでは取れない。カード内のリーフテキストを
+ * 文書順に走査して拾う (判定は lib/books.js の creatorFromLeafTexts)。
  */
 (function () {
   const C = window.__lcCore;
@@ -122,10 +130,58 @@
     return productAnchorCount() > 0;
   }
 
+  /*
+   * 所蔵マーカー: そのコードの作品を所蔵している場合にだけカード内に
+   * 現れるリンク。実地で確認したのは次の2種:
+   * - レビュー作成リンク https://book.dmm.co.jp/review/add/{code}/
+   * - 「単行本一覧」リンク /product/{数字}/{code}/#tab3
+   * 「最近チェックした作品」カルーセルのカードにはどちらも無い。
+   */
+  function hasOwnershipMarker(root, code) {
+    if (!root.querySelectorAll) return false;
+    for (const a of root.querySelectorAll("a[href]")) {
+      const h = a.getAttribute("href") || "";
+      if (h.includes("/review/add/" + code + "/")) return true;
+      if (h.includes("#tab3") && B.productCodeFromHref(h) === code) return true;
+    }
+    return false;
+  }
+
+  /*
+   * 商品リンクから祖先を遡り、同じコードの所蔵マーカーを含む最小の
+   * 部分木をカードのルートとする。マーカーが見つからなければ、その
+   * リンクは所蔵カードのものではない (カルーセルの宣伝タイル等)
+   * ので null を返して除外する。
+   */
+  function findCardRoot(anchor, code) {
+    let node = anchor;
+    for (let i = 0; i < 8 && node && node.nodeType === 1; i++) {
+      if (hasOwnershipMarker(node, code)) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  // ルート内のリーフ要素 (子要素を持たない要素) のテキストを文書順に
+  // 集める。各エントリは { text, isLink } (リンク内包かどうか)。
+  function leafTextEntries(root) {
+    const entries = [];
+    if (!root.querySelectorAll) return entries;
+    for (const el of root.querySelectorAll("*")) {
+      if (el.children && el.children.length > 0) continue;
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "IMG") continue;
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      entries.push({ text, isLink: !!el.closest("a") });
+    }
+    return entries;
+  }
+
   // 現在の文書から作品行を取り出す (このページで初出のものだけ、
   // 先勝ち)。戻り値は行の配列で、マージは lib/books.js の mergeRows。
   // 抽出範囲は所蔵グリッド内のみ (グリッドが特定できなければ文書
-  // 全体) とし、グリッド外の宣伝タイルを拾わない。
+  // 全体) とし、さらにカード単位で所蔵マーカーを必須とする。
   function extractPage(doc) {
     const out = [];
     const seen = new Set();
@@ -141,15 +197,13 @@
       const workId = B.productCodeFromHref(href);
       if (!workId) continue;
       if (seen.has(workId)) continue;
+
+      // 所蔵マーカーのあるカードだけを所蔵作品として取り出す
+      const card = findCardRoot(a, workId);
+      if (!card) continue;
       seen.add(workId);
 
-      // 商品リンクを含むアイテムコンテナ (画像を含む階層まで遡る)
-      let container = a;
-      for (let i = 0; i < 6 && container.parentElement; i++) {
-        if (container.querySelector && container.querySelector("img")) break;
-        container = container.parentElement;
-      }
-      const img = container.querySelector ? container.querySelector("img") : null;
+      const img = card.querySelector ? card.querySelector("img") : null;
 
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
@@ -167,26 +221,33 @@
         }
       }
 
-      // 著者: コンテナ内の author 系要素、または商品リンク以外の著者系リンク
+      // 著者: まず従来のヒューリスティクス (author 系クラス / 著者系
+      // リンク) を試し、取れなければカード内のリーフテキスト走査で
+      // 拾う (著者はプレーンテキストで出るため、通常は後者が効く)
       let creator = "";
-      const authorEl = container.querySelector
-        ? container.querySelector('[class*="author"], [class*="artist"], [class*="creator"]')
+      const authorEl = card.querySelector
+        ? card.querySelector('[class*="author"], [class*="artist"], [class*="creator"]')
         : null;
       if (authorEl) creator = authorEl.textContent.trim();
-      if (!creator && container.querySelectorAll) {
-        for (const link of container.querySelectorAll("a")) {
+      if (!creator && card.querySelectorAll) {
+        for (const link of card.querySelectorAll("a")) {
           if (link === a) continue;
           const lh = link.getAttribute("href") || "";
-          if (/author|artist|label|series/.test(lh)) {
+          if (/author|artist/.test(lh)) {
             creator = link.textContent.trim();
             if (creator) break;
           }
         }
       }
+      if (!creator) {
+        creator = B.creatorFromLeafTexts(leafTextEntries(card), title);
+      }
 
       let detail = href;
       try {
-        detail = new URL(href, location.href).href;
+        const u = new URL(href, location.href);
+        u.hash = ""; // #tab3 等の断片は作品 URL には不要
+        detail = u.href;
       } catch (e) {
         /* そのまま使う */
       }

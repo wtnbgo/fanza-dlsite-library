@@ -160,6 +160,80 @@ test("decideAfterPage: 通常は次ページへ進む", () => {
   );
 });
 
+test("creatorFromLeafTexts: タイトル→バッジ→著者→ジャンルの並びから著者を拾う", () => {
+  // 実地確認した所蔵カードの並び (「常識改変による性交の実践」)
+  const entries = [
+    { text: "常識改変による性交の実践", isLink: true },
+    { text: "完結", isLink: false },
+    { text: "角煮煮", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(
+    B.creatorFromLeafTexts(entries, "常識改変による性交の実践"),
+    "角煮煮"
+  );
+});
+
+test("creatorFromLeafTexts: バッジの無いカードでも著者を拾う", () => {
+  const entries = [
+    { text: "ちびっ娘ハーレムinワンルーム【1話試し読み付き】", isLink: true },
+    { text: "西村飯店他", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(
+    B.creatorFromLeafTexts(
+      entries,
+      "ちびっ娘ハーレムinワンルーム【1話試し読み付き】"
+    ),
+    "西村飯店他"
+  );
+});
+
+test("creatorFromLeafTexts: 最初の候補がジャンル行なら著者は空にする", () => {
+  // 著者の要素が無い (または並びが想定と違う) 場合は、後続のテキストを
+  // 推測で拾わず "" を返す
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "誰か", isLink: false },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "");
+});
+
+test("creatorFromLeafTexts: リンク文言は isLink でなくても読み飛ばす", () => {
+  const entries = [
+    "タイトル",
+    "単行本一覧",
+    "購入済み最新巻のレビューを書く",
+    "著者名",
+    "アダルトマンガ単行本",
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "著者名");
+});
+
+test("creatorFromLeafTexts: 候補が無ければ空文字", () => {
+  assert.equal(B.creatorFromLeafTexts([], "タイトル"), "");
+  assert.equal(B.creatorFromLeafTexts(null, "タイトル"), "");
+  assert.equal(
+    B.creatorFromLeafTexts([{ text: "タイトル", isLink: false }], "タイトル"),
+    ""
+  );
+  assert.equal(
+    B.creatorFromLeafTexts(
+      [
+        { text: "完結", isLink: false },
+        { text: "アダルトマンガ単行本", isLink: false },
+      ],
+      ""
+    ),
+    ""
+  );
+});
+
 test("mergeRows: 新規だけを数え、既存は上書きしない", () => {
   const rows = {
     b001: { work_id: "b001", title: "既存" },

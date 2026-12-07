@@ -59,6 +59,51 @@
     return /\d/.test(code) ? code : null;
   }
 
+  /*
+   * カード内のリーフテキスト列 (文書順) から著者名を取り出す純粋関数。
+   *
+   * 本棚カードの著者はリンクではなくプレーンテキストで出るため、
+   * クラス名やリンク先では拾えない。実地で確認したカード内の並びは
+   * 「タイトル → (バッジ) → 著者 → ジャンル → レビューを書くリンク →
+   * 単行本一覧リンク」で、著者はタイトルの後に来る最初の素のテキスト。
+   * entries: [{ text, isLink }] の配列 (文字列だけの配列でもよい。
+   * その場合はリンクでないテキストとして扱う)。title はカードの
+   * タイトル (img alt) で、タイトル自身の要素を読み飛ばすために使う。
+   *
+   * 読み飛ばすもの:
+   * - タイトルと完全一致するテキスト
+   * - バッジ類 (現時点で実地確認できているのは「完結」のみ。
+   *   セットは最小限に保ち、増やすときは実地の表示で裏を取ること)
+   * - リンクのテキスト (isLink のもの、および既知のリンク文言
+   *   「購入済み最新巻のレビューを書く」「単行本一覧」)
+   * 最初に残ったテキストが著者候補。ただしそれがジャンル行らしい
+   * (カテゴリ語 マンガ / 単行本 / 小説 を含む。実例「アダルトマンガ
+   * 単行本」) 場合は、著者の要素が無いか並びが想定と違うという
+   * ことなので、後続を推測で拾わず "" を返す。
+   */
+  const CREATOR_BADGE_TEXTS = new Set(["完結"]);
+  const CREATOR_GENRE_RE = /マンガ|単行本|小説/;
+
+  function normaliseLeafText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function creatorFromLeafTexts(entries, title) {
+    const titleText = normaliseLeafText(title);
+    for (const entry of entries || []) {
+      const isObj = entry != null && typeof entry === "object";
+      const text = normaliseLeafText(isObj ? entry.text : entry);
+      if (!text) continue;
+      if (titleText && text === titleText) continue;
+      if (CREATOR_BADGE_TEXTS.has(text)) continue;
+      if (isObj && entry.isLink) continue;
+      if (text === "単行本一覧" || text.includes("レビューを書く")) continue;
+      if (CREATOR_GENRE_RE.test(text)) return "";
+      return text;
+    }
+    return "";
+  }
+
   // 「全X件」の総件数表示を読む (取れなければ null)
   function parseTotal(text) {
     const m = String(text || "").match(/全\s*([\d,]+)\s*件/);
@@ -121,6 +166,7 @@
     parsePageParam,
     buildPageUrl,
     productCodeFromHref,
+    creatorFromLeafTexts,
     parseTotal,
     expectedPages,
     decideAfterPage,
