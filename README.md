@@ -1,7 +1,7 @@
 # fanza-dlsite-library（統合蔵書ライブラリ）
 
-FANZAブックス / FANZA同人 / DLsite の購入作品を統合管理するための個人用アプリと、
-そのデータ取得 (コレクター) のガイドライン。
+FANZAブックス / FANZA同人 / DLsite / Komiflo の購入作品を統合管理するための
+個人用アプリと、そのデータ取得 (コレクター) のガイドライン。
 
 GitHub リポジトリ: `wtnbgo/fanza-dlsite-library`（このリポジトリ自身）
 
@@ -19,16 +19,6 @@ GitHub リポジトリ: `wtnbgo/fanza-dlsite-library`（このリポジトリ自
    収集した目録はそのままアプリへ取り込まれます。データは Chrome
    プロファイル内の IndexedDB に保存されます。詳細は
    `extension/README.md` を参照してください。
-
-かつて存在した **Python スタンドアロン版 (`app/` 等) は廃止しました**。
-実装が3つに増えるのを避けるためです。最終状態は Git タグ
-**`standalone-python-final`** に保存してあり、次で取り出せます
-(スタンドアロン版のコード自体はそのタグの1つ前のコミット `9668035`
-までで完成しています):
-
-```sh
-git checkout standalone-python-final -- app collector deploy
-```
 
 どちらのアプリも蔵書データ自体は含まず、CSV / JSON の import で投入する
 汎用設計です (蔵書データは `data/` 等に置き、Git 管理外)。データ形式は

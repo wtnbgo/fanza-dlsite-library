@@ -219,8 +219,6 @@ Space のアクションとして以下を公開する（名前は小文字化�
 - **拡張内蔵版** (`extension/` の Chrome 拡張機能に内蔵) がもう1つの
   実装。データは Chrome プロファイル内の IndexedDB に保存される。
   データ形式は本仕様と共通で、Space 版と相互に import / export できる。
-- **Python スタンドアロン版は廃止** (実装の重複を避けるため)。
-  最終状態は Git タグ `standalone-python-final` に保存してある。
 
 ### added_at (取り込み日) と実効日
 
