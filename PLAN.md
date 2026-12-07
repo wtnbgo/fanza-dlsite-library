@@ -5,6 +5,9 @@
 その後の変更 (2026-12-07): 詳細収集は v1.5.0 で全ソース共通の
 タブ順次遷移方式 (手動開始) に統一され、Komiflo 一括収集は
 目録 + 購入明細までとなった。現行の拡張バージョンは 1.6.0。
+また現在の位置づけでは、主形態は拡張内蔵版 (配布用) で、Space 版は
+当初の Muse ネイティブ実装 (自分の Muse に本リポジトリの文書で
+再現可能) である。本文の「主実装は Space」という記述は計画時点のもの。
 以後の仕様の正は `APP_SPEC.md` と `extension/README.md` とする。
 
 ## 目的
@@ -27,7 +30,7 @@ FANZAブックス、FANZA同人、DLsite、Komiflo の購入作品を1つの蔵�
 
 ## アプリの置き場所
 
-主実装は Muse の Screen (Space、fullstack web artifact)。
+当初の主実装は Muse の Screen (Space、fullstack web artifact)。
 - 蔵書データ、本棚、タグ、既読状態は Space 側に保存される
 - 公開可能な形に仕立てる: アプリ本体には個人データを含めず、データは import で投入する汎用設計にする
 
