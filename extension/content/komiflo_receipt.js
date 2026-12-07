@@ -35,15 +35,63 @@
     return st.display !== "none" && st.visibility !== "hidden";
   }
 
-  // 「詳細」を含むクリック可能要素 (注文ごとの明細ボタン) を文書順に集める
-  function detailTriggers() {
+  // node の子要素を文書順に集める。open な shadow root があれば、その
+  // 中身もホスト要素の直後に辿る。明細ページの「詳細」やタブは
+  // a / button とは限らず、素の div や shadow DOM 内にあることが
+  // あるため、セレクタで絞らず全要素を走査する。
+  function collectDeep(node, out) {
+    for (const el of node.children) {
+      out.push(el);
+      if (el.shadowRoot) collectDeep(el.shadowRoot, out);
+      collectDeep(el, out);
+    }
+  }
+
+  // ページ内の全要素 (open な shadow root の中を含む) を文書順に返す
+  function deepElements() {
     const out = [];
-    for (const el of document.querySelectorAll('a, button, [role="button"]')) {
+    collectDeep(document, out);
+    return out;
+  }
+
+  // el の子孫要素 (shadow root の中を含む) を返す
+  function descendantsOf(el) {
+    const out = [];
+    if (el.shadowRoot) collectDeep(el.shadowRoot, out);
+    collectDeep(el, out);
+    return out;
+  }
+
+  // matches のうち、子孫にもマッチがあるもの (中身を包んでいるだけの
+  // 要素) を落とし、実際にクリックする最深の要素だけを残す
+  function deepestOnly(matches) {
+    const set = new Set(matches);
+    return matches.filter((el) => !descendantsOf(el).some((d) => set.has(d)));
+  }
+
+  // 「詳細」を含む要素 (注文ごとの明細ボタン) を文書順に集める。
+  // タグや role で絞らず、テキストに「詳細」を含む短い可視要素を
+  // 対象にし、最深のものだけを残す。
+  function detailTriggers() {
+    const matches = [];
+    for (const el of deepElements()) {
       if (!isVisible(el)) continue;
       const t = cleanText(el);
-      if (t && t.length <= 12 && /詳細/.test(t)) out.push(el);
+      if (t && t.length <= 12 && /詳細/.test(t)) matches.push(el);
     }
-    return out;
+    return deepestOnly(matches);
+  }
+
+  // 「詳細」という文字自体がページ内の何か所に出てくるかを数える
+  // (失敗時の診断用)。文字を含む要素のうち、子孫にも同じ文字を含む
+  // 要素が無いもの = 文字の出どころだけを数える。0 なら、到達できる
+  // DOM のどこにも文字が無い (closed な shadow root やフレームの
+  // 中など) ことを意味する。
+  function countDetailTextHits() {
+    const withText = deepElements().filter((el) =>
+      /詳細/.test(el.textContent || "")
+    );
+    return deepestOnly(withText).length;
   }
 
   // 一覧は SPA 描画で、ランナーが開始した時点ではまだ注文行が出ていない
@@ -60,14 +108,17 @@
     return detailTriggers().length > 0;
   }
 
-  // 「ストア」タブらしいクリック可能要素 (テキストがちょうど「ストア」)。
+  // 「ストア」タブらしい要素 (テキストがちょうど「ストア」)。
   // 一覧には「読み放題」「ストア」のタブがあり、ストアの注文は
   // 「ストア」側にしか出ないため、フォールバックで切り替える。
+  // 「詳細」と同じくタグで絞らず全要素から探し、最深のものを返す。
   function storeTabElement() {
-    for (const el of document.querySelectorAll('a, button, [role="button"], [role="tab"], li')) {
-      if (isVisible(el) && cleanText(el) === "ストア") return el;
+    const matches = [];
+    for (const el of deepElements()) {
+      if (isVisible(el) && cleanText(el) === "ストア") matches.push(el);
     }
-    return null;
+    const leaves = deepestOnly(matches);
+    return leaves.length ? leaves[0] : null;
   }
 
   // トリガーを含む注文行 (日付らしいテキストを含む階層) を探す。
@@ -213,10 +264,15 @@
     if (orders === 0) {
       // 失敗理由が次回の報告だけで分かるよう、観測した事実を入れる
       if (!hasTriggers) {
+        const textHits = countDetailTextHits();
         throw new C.StopError(
           "購入明細の表示を約" + Math.round(diag.waitedMs / 1000) +
           "秒待ちましたが、「詳細」ボタンが1つも見つかりませんでした" +
           (diag.storeTabClicked ? " (「ストア」タブもクリックしました)" : "") +
+          (textHits > 0
+            ? " (「詳細」という文字を含む要素は " + textHits +
+              " 件ありましたが、ボタンとして使えるものがありませんでした)"
+            : " (ページ内に「詳細」という文字自体が見つかりませんでした)") +
           "。購入明細の一覧が表示されているか確認してください。"
         );
       }
