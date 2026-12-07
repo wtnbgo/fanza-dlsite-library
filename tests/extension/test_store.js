@@ -451,7 +451,7 @@ test("applyEnrichResult: ブックスの著者は空欄の場合だけ詳細の�
 test("applyEnrichResult: DLsite の creator は作品ページのメーカーで上書きする", async () => {
   const store = newStore();
   await store.importRows([
-    { source: "dlsite", work_id: "RJ000001", title: "伝播した作品", creator: "ろたたた!", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000001", title: "伝播した作品", creator: "サンプル堂", category: "game", purchase_date: "" },
     { source: "dlsite", work_id: "RJ000002", title: "通常の作品", creator: "既存サークル", category: "book", purchase_date: "" },
   ]);
   // 誤った creator は作品ページの値で上書きされる
