@@ -260,6 +260,35 @@
     return { updates, matchedWorks, unmatchedTitles, undatedWorks };
   }
 
+  /*
+   * 作品詳細ツアーの結果集計。pending (対象作品の順序つきリスト) と
+   * results (work_id → {ok, reason}) から、完了通知用の結果リストと
+   * 成功/失敗件数を作る。結果が記録されていない作品 (一覧の全ページを
+   * 探しても見つからなかった作品) は「購入一覧で見つかりませんでした」
+   * の失敗として数える。コレクター (結果リストの生成) とワーカー
+   * (件数の再集計) の両方が同じ規則で数えるためにここへ置く。
+   */
+  function summariseTourResults(pending, results) {
+    const list = [];
+    let okCount = 0;
+    for (const item of pending || []) {
+      const id = String((item && item.work_id) || "");
+      if (!id) continue;
+      const r = results ? results[id] : null;
+      if (r && r.ok) {
+        okCount += 1;
+        list.push({ work_id: id, ok: true, reason: "" });
+      } else {
+        list.push({
+          work_id: id,
+          ok: false,
+          reason: (r && r.reason) || "購入一覧で見つかりませんでした",
+        });
+      }
+    }
+    return { list, okCount, failCount: list.length - okCount };
+  }
+
   return {
     SOURCE,
     stripSignedUrl,
@@ -268,6 +297,7 @@
     pickTitle,
     newIdsAmong,
     maxListPage,
+    summariseTourResults,
     normaliseReceiptDate,
     extractReceiptDate,
     containsReceiptDate,

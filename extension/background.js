@@ -23,6 +23,7 @@ importScripts(
 
 const model = self.__lcModel;
 const enrich = self.__lcEnrich;
+const komifloLib = self.__lcKomiflo;
 const jobLib = self.__lcJobState;
 
 /*
@@ -317,38 +318,16 @@ const JOB_SOURCES = {
 };
 
 const CATALOG_STEP_TIMEOUT_MS = 10 * 60 * 1000; // 目録・明細ステップの上限
-const ITEM_STEP_TIMEOUT_MS = 2 * 60 * 1000; // 作品ページ1件の上限
 const TAB_LOAD_TIMEOUT_MS = 60 * 1000;
 const TAB_SETTLE_MS = 1500; // 読み込み完了後の描画待ち
 const START_RETRY_COUNT = 15; // コンテンツスクリプト未注入へのリトライ回数
 const JOB_STATUS_STALE_MS = 11 * 60 * 1000; // これより古い running は失効扱い
 
 let jobRunning = false;
-// 強制終了されたら立つ。ステップ単位でエラーを飲んで続行するループ
-// (Komiflo 作品詳細) が、強制終了まで飲んでしまわないための判定用。
-let jobCancelRequested = false;
 const doneWaiters = new Map(); // source -> waiter (settle / timer / jobId / tabId / onRemoved)
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// 強制終了 (jobCancelRequested) に即応するための分割スリープ。
-// 待機の合間にフラグを見て、立っていたら StepError で抜ける
-// (長い待機の途中で強制終了されても固まらないため)。
-async function sleepCancellable(ms) {
-  let remaining = ms;
-  while (remaining > 0) {
-    if (jobCancelRequested) {
-      throw namedError("StepError", "ジョブが強制終了されました");
-    }
-    const chunk = Math.min(250, remaining);
-    await sleepMs(chunk);
-    remaining -= chunk;
-  }
-  if (jobCancelRequested) {
-    throw namedError("StepError", "ジョブが強制終了されました");
-  }
 }
 
 /*
@@ -478,7 +457,6 @@ async function jobBusy() {
 function tryBeginJob() {
   if (jobRunning) return false;
   jobRunning = true;
-  jobCancelRequested = false;
   return true;
 }
 
@@ -522,7 +500,6 @@ async function runJob(label, body) {
  * 「実行中」のまま固まる状態への対処。2026-12-07 実地報告)。
  */
 async function forceCancelJob() {
-  jobCancelRequested = true;
   for (const waiter of Array.from(doneWaiters.values())) {
     waiter.settle(
       null,
@@ -637,11 +614,19 @@ async function findOrCreateTab(spec) {
 
 // コンテンツスクリプトの注入が終わっていない間は少し待って送り直す。
 // 成功したら null、失敗したら最後のエラーを返す。
-async function trySendStart(tabId, source, jobId) {
+// extra は LC_START に載せる追加フィールド (Komiflo 作品詳細ツアーの
+// 対象作品リストなど)。コレクター側は同じジョブ ID の再送を無視する
+// ため、リトライで二重に開始されることはない。
+async function trySendStart(tabId, source, jobId, extra) {
   let lastError = null;
   for (let i = 0; i < START_RETRY_COUNT; i++) {
     try {
-      await chrome.tabs.sendMessage(tabId, { type: "LC_START", source, jobId });
+      await chrome.tabs.sendMessage(tabId, {
+        type: "LC_START",
+        source,
+        jobId,
+        ...(extra || {}),
+      });
       return null;
     } catch (e) {
       lastError = e;
@@ -657,8 +642,8 @@ function isConnectionError(e) {
   return /Receiving end does not exist|Could not establish connection/i.test(m);
 }
 
-async function sendStart(tabId, source, label, jobId) {
-  let lastError = await trySendStart(tabId, source, jobId);
+async function sendStart(tabId, source, label, jobId, extra) {
+  let lastError = await trySendStart(tabId, source, jobId, extra);
   if (!lastError) return;
   if (isConnectionError(lastError)) {
     // 拡張機能を読み込む前から開かれていたタブにはコンテンツスクリプトが
@@ -668,7 +653,7 @@ async function sendStart(tabId, source, label, jobId) {
       await chrome.tabs.reload(tabId);
       await waitForTabComplete(tabId);
       await sleepMs(TAB_SETTLE_MS);
-      lastError = await trySendStart(tabId, source, jobId);
+      lastError = await trySendStart(tabId, source, jobId, extra);
     } catch (e) {
       /* リロードに失敗した場合は元の接続エラーをそのまま報告する */
     }
@@ -728,133 +713,64 @@ async function runCatalogStep(source, stepLabel) {
 }
 
 /*
- * Komiflo の作品ページ (/item/{id}) は、新しいタブで直接開くと空ページ
- * や 404 になる (2026-12-07 ユーザー実地確認: 他に Komiflo のタブが
- * 無い状態で新規タブに URL を入れると 100% 再現し、ストアのページを
- * 一度読み込んだタブからなら入れる)。タブごとのセッション状態
- * (sessionStorage 相当) をストア側のページが確立するためで、作品ごとに
- * 新規タブを開く従来方式はこの条件に当たり、「作品ページの描画を
- * 待っています…」で固まった。対策として、作品詳細ジョブではタブを
- * 1つだけ開き、まずストアのトップで温めてから、同じタブを作品ページへ
- * 順に遷移させる (同一タブ内の遷移ではセッション状態が保持される)。
- * 目録・明細ページは入口ページなので、冷えたタブでも従来どおり開ける。
+ * Komiflo 作品詳細は「購入一覧からのページ内ツアー」で収集する。
+ *
+ * 作品ページ (/item/{id}) は /item/ へのフルロード遷移が不安定で、
+ * 新規タブで直接開くと空ページや 404 になり、温めたタブから連続で
+ * 開き続けてもサイト側の API 失敗経路 (アラート "{}" → /error/404)
+ * に落ちることが実地で分かった (2026-12-07)。一方、購入一覧
+ * (グリッド表示) の各カードのハンバーガーメニュー内にある「i」
+ * ボタンから同じタブで作品ページへ移る経路は安定して開ける
+ * (同じく実地確認)。そのため作品詳細ジョブは、購入一覧のタブを
+ * 1つ開き、対象作品リストを LC_START で渡して、ページ内の
+ * ツアーコレクター (content/komiflo.js) にカード→メニュー→「i」
+ * の順に辿らせる。ツアーは作品ごとの結果を1回の LC_DONE で返し、
+ * 成功分の拡張メタはコレクターがその場で LC_APPLY_ENRICHMENT
+ * (従来の適用経路) により適用する。ワーカーはタブを開いて開始し、
+ * 完了を待ってタブを閉じるだけである。
  */
-const KOMIFLO_STORE_TOP_URL = "https://store.komiflo.com/";
-const KOMIFLO_WARMUP_FALLBACK_URL = "https://store.komiflo.com/item/list/mycontents";
-// 温めた直後はトップ側のセッション状態がまだ効いていないことがある
-// ため、最初の作品ページへ進む前に置く追加の静定時間
-const KOMIFLO_WARM_SETTLE_MS = 5000;
-// 作品ページを間断なく開き続けるとサイト側の API 失敗経路に落ちる
-// (後述) ため、遷移と遷移の間に置く間隔
-const KOMIFLO_ITEM_INTERVAL_MS = 4000;
+const KOMIFLO_LIST_URL = "https://store.komiflo.com/item/list/mycontents";
 
-// タブが Komiflo ストアのエラーページ (/error/...) にいるかどうか。
-// 作品ページの読み込みがサイト側の API 失敗に当たると、サイトは
-// アラート ("{}") を出し、OK を押すと /error/404 へ遷移する
-// (2026-12-07 実地)。アラート表示中はページ側の JS が止まるため、
-// コレクターは完了通知を出せず、従来は1件ごとに上限時間いっぱい
-// 待たされていた。遷移後にこのパスを見たら即失敗として扱う。
-async function tabOnKomifloErrorPage(tabId) {
+// Komiflo 作品詳細ツアーの1ステップ: 購入一覧 (グリッド表示) の
+// タブを開き、対象作品を渡してツアーを開始し、LC_DONE を待つ。
+// タブはこのステップが所有し、終了時 (完了・失敗・強制終了) に
+// 必ず閉じる。全体の上限は目録ステップと同じ10分 (ツアー側は
+// LC_PROGRESS で進捗を送るため、ポップアップに途中経過が出る)。
+async function runKomifloTourStep(items) {
+  await setJobStatus({
+    step: "作品詳細",
+    message: "Komiflo 購入一覧 (グリッド表示) を開いています…",
+  });
+  const tab = await chrome.tabs.create({ url: KOMIFLO_LIST_URL, active: true });
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || !tab.url) return false;
-    return new URL(tab.url).pathname.startsWith("/error/");
-  } catch (e) {
-    return false;
-  }
-}
-
-// ストアのトップを読み込んでタブを温める。トップが読み込めなければ
-// 購入一覧ページで温め直す。どちらも失敗したら例外にする。
-async function openKomifloWarmTab() {
-  let tab = await chrome.tabs.create({ url: KOMIFLO_STORE_TOP_URL, active: true });
-  try {
-    await waitForTabComplete(tab.id);
-  } catch (e) {
-    try {
-      await chrome.tabs.update(tab.id, { url: KOMIFLO_WARMUP_FALLBACK_URL });
-      await waitForTabComplete(tab.id, KOMIFLO_WARMUP_FALLBACK_URL);
-    } catch (e2) {
-      // タブ自体が消えている場合は作り直して温める
-      tab = await chrome.tabs.create({ url: KOMIFLO_WARMUP_FALLBACK_URL, active: true });
-      await waitForTabComplete(tab.id);
-    }
-  }
-  await sleepMs(TAB_SETTLE_MS);
-  return tab;
-}
-
-// Komiflo 作品ページ1件: 温めたタブを作品ページへ遷移させて収集する。
-// タブの所有権は呼び出し側 (collectKomifloItemDetails) にあり、
-// ここでは閉じない (閉じるのはジョブ終了時の呼び出し側)。
-async function runKomifloItemStep(item, tabId) {
-  const label = "Komiflo 作品詳細 (" + item.work_id + ")";
-  const jobId = jobLib.newJobId();
-  await jobRegistry.register("komiflo_item", jobId, tabId);
-  try {
-    await chrome.tabs.update(tabId, { url: item.detail_url });
-    await waitForTabComplete(tabId, item.detail_url);
-    // 着いた先が想定の作品ページであることを確認してから開始する
-    // (URL は検証済み ID から組み立ててあるが、リダイレクト等で
-    // 別ページに落ちていたら開始しない)
-    let loadedUrl = "";
-    try {
-      const loaded = await chrome.tabs.get(tabId);
-      loadedUrl = (loaded && loaded.url) || "";
-    } catch (e) {
-      /* 取得できなければ不一致として扱う */
-    }
-    let pathname = "";
-    try {
-      pathname = new URL(loadedUrl).pathname;
-    } catch (e) {
-      /* そのまま不一致 */
-    }
-    // サイト側の API 失敗経路に落ちてエラーページへ遷移していたら、
-    // 作品ページではないので開始せず即失敗にする
-    if (pathname.startsWith("/error/")) {
-      throw namedError(
-        "StepError",
-        label + ": サイトのエラーページに移動しました"
-      );
-    }
-    if (
-      pathname !== "/item/" + item.work_id &&
-      pathname !== "/item/" + item.work_id + "/"
-    ) {
-      throw namedError(
-        "StepError",
-        label + " のページ URL が想定と異なります: " + (loadedUrl || "(取得できませんでした)")
-      );
-    }
+    await waitForTabComplete(tab.id, KOMIFLO_LIST_URL);
     await sleepMs(TAB_SETTLE_MS);
-    const done = waitForDone("komiflo_item", ITEM_STEP_TIMEOUT_MS, label, {
+    const jobId = jobLib.newJobId();
+    await jobRegistry.register("komiflo_item", jobId, tab.id);
+    const done = waitForDone("komiflo_item", CATALOG_STEP_TIMEOUT_MS, "Komiflo 作品詳細", {
       jobId,
-      tabId,
+      tabId: tab.id,
     });
     try {
-      await sendStart(tabId, "komiflo_item", label, jobId);
+      await sendStart(tab.id, "komiflo_item", "Komiflo 作品詳細", jobId, { items });
+      await setJobStatus({ step: "作品詳細", message: "Komiflo 作品詳細を収集中…" });
       const result = await done;
       if (!result.ok) {
-        throw namedError("StepError", result.summary || label + " の収集が失敗しました");
+        throw namedError("StepError", result.summary || "Komiflo 作品詳細の収集が失敗しました");
       }
       return result;
     } catch (e) {
       cancelDoneWaiter("komiflo_item");
-      // タイムアウト等で終わった場合も、タブがエラーページに落ちて
-      // いればそちらを理由にする。アラート→OK→遷移の完了が読み込み
-      // 直後の確認より後になることがあり、その場合はここで初めて
-      // 検知できる (上限時間の待機自体は従来どおり維持する)。
-      if (await tabOnKomifloErrorPage(tabId)) {
-        throw namedError(
-          "StepError",
-          label + ": サイトのエラーページに移動しました"
-        );
-      }
       throw e;
+    } finally {
+      await jobRegistry.clear("komiflo_item");
     }
   } finally {
-    await jobRegistry.clear("komiflo_item");
+    try {
+      await chrome.tabs.remove(tab.id);
+    } catch (e) {
+      /* 既に閉じられている場合は何もしない */
+    }
   }
 }
 
@@ -879,95 +795,26 @@ function startKomifloBundle() {
 
 /*
  * Komiflo 作品詳細の収集本体 (単独ジョブ用)。詳細が未収集の作品を、
- * 温めた1つのタブを順に遷移させて収集する (タブを温める理由は
- * openKomifloWarmTab のコメント参照)。1件の失敗 (タイムアウト・
- * 停止条件・データなし) でジョブ全体は止めず、件数を数えて次へ進む。
+ * 購入一覧からのページ内ツアーで収集する (方式の理由は
+ * runKomifloTourStep のコメント参照)。1件の失敗でジョブ全体は
+ * 止めず、ツアーが返した作品ごとの結果を集計して返す。
  * まとめて収集から分離した理由は、実地で1件の固まりがジョブ全体を
- * 止めてしまったため (2026-12-07)。タブはジョブ終了時に必ず閉じる
- * (完了・エラー・強制終了のいずれでも finally で閉じる)。強制終了
- * された場合は、その時点でジョブ自体を中止する (失敗として飲まない)。
- *
- * 温めタブ方式でも、作品ページを間断なく開き続けるとサイト側の
- * API 失敗経路 (アラート "{}" → /error/404) に落ちることが実地で
- * 分かったため (2026-12-07)、温め後に追加の静定時間を置き、遷移
- * ごとに間隔を空け、失敗した作品は最後にもう1周だけ再試行する。
- * 失敗として数えるのは、再試行でも失敗した作品だけである。
+ * 止めてしまったため (2026-12-07)。
  */
 async function collectKomifloItemDetails() {
   const store = await getStore();
   const items = await store.listKomifloPendingDetails(60);
-  let okCount = 0;
-  let failCount = 0;
-  if (items.length === 0) return { total: 0, okCount, failCount };
-  let tab = null;
-  try {
-    tab = await openKomifloWarmTab();
-    // 温めた直後はトップ側のセッション状態がまだ効いていないことが
-    // あるため、最初の作品ページへ進む前に追加で静定する
-    await sleepCancellable(KOMIFLO_WARM_SETTLE_MS);
-    // ジョブ全体を通して最初の遷移かどうか (間隔は2件目以降に置く)
-    let firstNavigation = true;
-    // 1件分の試行。成功したら true、失敗したら false を返す。
-    // ジョブ中止系 (強制終了・タブを閉じられた) は例外のまま投げる。
-    const attemptItem = async (item, stepLabel) => {
-      if (jobCancelRequested) {
-        throw namedError("StepError", "ジョブが強制終了されました");
-      }
-      // 温めたタブがユーザーに閉じられていたら、残り全件を失敗として
-      // 数え続けるのではなくジョブを中止する (ステップ側のタブ削除
-      // 検知と同じ扱い)
-      try {
-        await chrome.tabs.get(tab.id);
-      } catch (e) {
-        throw namedError("StepError", "収集ページのタブが閉じられたため中止しました");
-      }
-      if (!firstNavigation) {
-        await sleepCancellable(KOMIFLO_ITEM_INTERVAL_MS);
-      }
-      firstNavigation = false;
-      await setJobStatus({
-        step: stepLabel,
-        message: "「" + item.title + "」の作品ページを開いて収集中…",
-      });
-      try {
-        await runKomifloItemStep(item, tab.id);
-        return true;
-      } catch (e) {
-        if (jobCancelRequested) throw e;
-        return false;
-      }
-    };
-    const failedItems = [];
-    for (let i = 0; i < items.length; i++) {
-      const ok = await attemptItem(
-        items[i],
-        "作品詳細 " + (i + 1) + "/" + items.length
-      );
-      if (ok) okCount += 1;
-      else failedItems.push(items[i]);
-    }
-    // 失敗した作品だけ、同じ間隔でもう1周だけ再試行する (サイト側の
-    // 一時的な API 失敗・レート制限を、時間を置いた再試行で拾うため)
-    const stillFailed = [];
-    for (let i = 0; i < failedItems.length; i++) {
-      const ok = await attemptItem(
-        failedItems[i],
-        "作品詳細 再試行 " + (i + 1) + "/" + failedItems.length
-      );
-      if (ok) okCount += 1;
-      else stillFailed.push(failedItems[i]);
-    }
-    failCount = stillFailed.length;
-  } finally {
-    if (tab) {
-      try {
-        await chrome.tabs.remove(tab.id);
-      } catch (e) {
-        /* 既に閉じられている場合は何もしない */
-      }
-    }
+  if (items.length === 0) return { total: 0, okCount: 0, failCount: 0 };
+  const result = await runKomifloTourStep(items);
+  // ツアーの結果リストを work_id → 結果 の対応に戻し、対象リストに
+  // 対する集計を共通規則 (lib/komiflo.js) で行う。結果に無い作品は
+  // 「購入一覧で見つかりませんでした」の失敗として数える。
+  const byId = {};
+  for (const r of result.results || []) {
+    if (r && r.work_id) byId[String(r.work_id)] = r;
   }
-  return { total: items.length, okCount, failCount };
+  const agg = komifloLib.summariseTourResults(items, byId);
+  return { total: items.length, okCount: agg.okCount, failCount: agg.failCount };
 }
 
 function startKomifloItemsJob() {
@@ -1055,6 +902,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok });
     })().catch(() => sendResponse({ ok: false }));
     return true;
+  }
+
+  if (msg.type === "LC_PROGRESS") {
+    // Komiflo 作品詳細ツアーの途中経過をジョブステータスへ反映する
+    // (ポップアップが開き直されても進捗が追えるようにするため。
+    // ポップアップ自身も LC_PROGRESS を直接受けて表示する)。
+    // 送信元は対象ホストのコンテンツスクリプトに限る。
+    if (
+      jobRunning &&
+      msg.source === "komiflo_item" &&
+      typeof msg.message === "string" &&
+      contentSenderOk(sender, "komiflo_item")
+    ) {
+      setJobStatus({ step: "作品詳細", message: msg.message });
+    }
+    return;
   }
 
   if (msg.type === "LC_IMPORT_ROWS") {

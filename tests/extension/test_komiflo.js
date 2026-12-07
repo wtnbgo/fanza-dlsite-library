@@ -4,7 +4,8 @@
  *
  * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、一覧の
  *   ビューアリンクからの ID 抽出・タイトル選択・新規 ID による終端判定、
- *   ページネーションからの最終ページ判定、購入明細の日付抽出
+ *   ページネーションからの最終ページ判定、作品詳細ツアーの結果集計、
+ *   購入明細の日付抽出
  *   (和文形式・スラッシュ形式) とタイトル→日付の突き合わせ:
  *   完全一致・重複時は最も古い日付・一致しない明細/作品の扱い)
  * - 実データ (data/komiflo_mycontents.csv、git 管理外) の取り込み:
@@ -457,4 +458,48 @@ test("normaliseRow: extra は文字列の組だけ通す", () => {
     extra: { "ページ数": 450, "空": "", "出版社名": "社" },
   });
   assert.deepEqual(row.extra, { "ページ数": "450", "出版社名": "社" });
+});
+
+test("summariseTourResults: 成功・失敗 (理由つき) を対象順に集計する", () => {
+  const pending = [
+    { work_id: "101", detail_url: "https://store.komiflo.com/item/101" },
+    { work_id: "102", detail_url: "https://store.komiflo.com/item/102" },
+    { work_id: "103", detail_url: "https://store.komiflo.com/item/103" },
+  ];
+  const agg = K.summariseTourResults(pending, {
+    101: { ok: true, reason: "" },
+    102: { ok: false, reason: "詳細ボタン(i)が見つかりませんでした" },
+    103: { ok: true },
+  });
+  assert.equal(agg.okCount, 2);
+  assert.equal(agg.failCount, 1);
+  assert.deepEqual(agg.list, [
+    { work_id: "101", ok: true, reason: "" },
+    { work_id: "102", ok: false, reason: "詳細ボタン(i)が見つかりませんでした" },
+    { work_id: "103", ok: true, reason: "" },
+  ]);
+});
+
+test("summariseTourResults: 結果の無い作品は「見つかりませんでした」の失敗", () => {
+  const agg = K.summariseTourResults(
+    [{ work_id: "201" }, { work_id: "202" }],
+    { 201: { ok: true } }
+  );
+  assert.equal(agg.okCount, 1);
+  assert.equal(agg.failCount, 1);
+  assert.deepEqual(agg.list[1], {
+    work_id: "202",
+    ok: false,
+    reason: "購入一覧で見つかりませんでした",
+  });
+});
+
+test("summariseTourResults: 空の対象と不正な行では 0 件になる", () => {
+  assert.deepEqual(K.summariseTourResults([], {}), {
+    list: [],
+    okCount: 0,
+    failCount: 0,
+  });
+  const agg = K.summariseTourResults([{ work_id: "" }, null, {}], null);
+  assert.deepEqual(agg, { list: [], okCount: 0, failCount: 0 });
 });
