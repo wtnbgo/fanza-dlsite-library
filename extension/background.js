@@ -61,18 +61,31 @@ function namedError(name, message) {
 
 /* ---- 公開ページの取得 (年齢確認ゲート対応) ---- */
 
+const FETCH_TIMEOUT_MS = 60 * 1000; // 応答が無いまま固まるのを防ぐ上限
+
 async function fetchOnce(url, counter) {
   // 日次上限はリクエスト総数で数える (監査 F8): 実際に fetch する
   // たびに呼び出し元のカウンタを進める
   if (counter) counter.requests = (counter.requests || 0) + 1;
   let resp;
+  // fetch にタイムアウトが無いと、応答しない接続で詳細収集 tick が
+  // 永久に止まり (ticking が戻らない)、以後の収集が全て止まる。
+  // 中断は通常の取得失敗 (FetchError) として扱う。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  let html;
   try {
     resp = await fetch(url, {
       credentials: "include",
       headers: { "Accept-Language": "ja,en;q=0.5" },
+      signal: controller.signal,
     });
+    // 本文の読み込みまで同じタイマーの対象にする
+    html = await resp.text();
   } catch (e) {
     throw namedError("FetchError", "取得に失敗しました: " + url + ": " + e.message);
+  } finally {
+    clearTimeout(timer);
   }
   // 401 (認証壁) と 503 (混雑・メンテナンス) も停止条件として扱う
   if (
@@ -89,7 +102,7 @@ async function fetchOnce(url, counter) {
   if (!resp.ok) {
     throw namedError("FetchError", "HTTP " + resp.status + ": " + url);
   }
-  return { finalUrl: resp.url, html: await resp.text() };
+  return { finalUrl: resp.url, html };
 }
 
 /*
@@ -225,9 +238,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 /* ---- 「開いて収集」ジョブランナー ----
  *
  * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、
+ * 既存タブを再利用する場合はそのタブをアクティブ化してウィンドウを
+ * 前面に出す (別ウィンドウで進んで「進まない」ように見えるのを防ぐ)。
  * 読み込み完了を待ってからコンテンツスクリプトへ LC_START を送り、
  * コンテンツスクリプトが broadcast する LC_DONE (ソース + ジョブ ID +
  * 送信元タブで照合) を待って完了とする。同時に走るジョブは1つだけ。
+ * ステップのタブが閉じられた場合は、タイムアウトを待たずに即座に
+ * 中止する (読み込み待ち・LC_DONE 待ちの両方でタブの削除を監視)。
  * ジョブ ID はステップごとに発行して登録簿 (chrome.storage.session)
  * に載せ、コレクターの再開・取り込みもその ID で照合する。
  * 状態は chrome.storage.local の lcJobStatus に記録するので、
@@ -274,7 +291,7 @@ const START_RETRY_COUNT = 15; // コンテンツスクリプト未注入への�
 const JOB_STATUS_STALE_MS = 11 * 60 * 1000; // これより古い running は失効扱い
 
 let jobRunning = false;
-const doneWaiters = new Map(); // source -> { resolve, reject, timer, jobId, tabId }
+const doneWaiters = new Map(); // source -> waiter (settle / timer / jobId / tabId / onRemoved)
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -297,22 +314,43 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   ) {
     return;
   }
-  doneWaiters.delete(msg.result.source);
-  clearTimeout(waiter.timer);
-  waiter.resolve(msg.result);
+  waiter.settle(msg.result, null);
 });
 
 function waitForDone(source, timeoutMs, label, expected) {
   const prev = doneWaiters.get(source);
   if (prev) {
-    clearTimeout(prev.timer);
-    prev.reject(namedError("StepError", label + " の待機が新しい待機に置き換わりました"));
+    prev.settle(
+      null,
+      namedError("StepError", label + " の待機が新しい待機に置き換わりました")
+    );
   }
   let waiter;
   const promise = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      doneWaiters.delete(source);
-      reject(
+    waiter = {
+      jobId: expected ? expected.jobId : null,
+      tabId: expected ? expected.tabId : null,
+      settled: false,
+      timer: null,
+      onRemoved: null,
+      // 解決・拒否のどちらで終わっても、タイマーとタブ監視を必ず解除する。
+      // 既に settle 済みの場合は何もしない (二重 settle は無害)。
+      settle(result, error) {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        if (waiter.timer) clearTimeout(waiter.timer);
+        if (waiter.onRemoved) {
+          chrome.tabs.onRemoved.removeListener(waiter.onRemoved);
+          waiter.onRemoved = null;
+        }
+        if (doneWaiters.get(source) === waiter) doneWaiters.delete(source);
+        if (error) reject(error);
+        else resolve(result);
+      },
+    };
+    waiter.timer = setTimeout(() => {
+      waiter.settle(
+        null,
         namedError(
           "StepError",
           label + " の収集がタイムアウトしました (制限時間内に完了しませんでした)。" +
@@ -320,13 +358,19 @@ function waitForDone(source, timeoutMs, label, expected) {
         )
       );
     }, timeoutMs);
-    waiter = {
-      resolve,
-      reject,
-      timer,
-      jobId: expected ? expected.jobId : null,
-      tabId: expected ? expected.tabId : null,
-    };
+    // 収集ページのタブが閉じられたら、タイムアウトを待たずに即座に中止する
+    // (閉じられたタブからの LC_DONE は永遠に来ないため)
+    if (waiter.tabId != null) {
+      waiter.onRemoved = (removedTabId) => {
+        if (removedTabId === waiter.tabId) {
+          waiter.settle(
+            null,
+            namedError("StepError", "収集ページのタブが閉じられたため中止しました")
+          );
+        }
+      };
+      chrome.tabs.onRemoved.addListener(waiter.onRemoved);
+    }
   });
   // 呼び出し側が await する前に reject されても未処理 rejection にしない
   promise.catch(() => {});
@@ -338,9 +382,7 @@ function waitForDone(source, timeoutMs, label, expected) {
 function cancelDoneWaiter(source) {
   const waiter = doneWaiters.get(source);
   if (waiter) {
-    doneWaiters.delete(source);
-    clearTimeout(waiter.timer);
-    waiter.reject(namedError("StepError", "ステップの開始に失敗しました"));
+    waiter.settle(null, namedError("StepError", "ステップの開始に失敗しました"));
   }
 }
 
@@ -407,33 +449,90 @@ async function runJob(label, body) {
   }
 }
 
-async function waitForTabComplete(tabId) {
+// 末尾スラッシュの有無だけが違う URL は同一ページとみなす
+// (サーバー側の正規化で付いたり消えたりするため)
+function samePageUrl(actual, expected) {
+  if (!actual || !expected) return false;
+  if (actual === expected) return true;
+  const strip = (u) => (u.endsWith("/") ? u.slice(0, -1) : u);
+  return strip(actual) === strip(expected);
+}
+
+async function waitForTabComplete(tabId, expectedUrl) {
   let tab = null;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch (e) {
     /* 取得できなければ onUpdated で待つ */
   }
-  if (tab && tab.status === "complete") return;
+  if (
+    tab &&
+    tab.status === "complete" &&
+    (!expectedUrl || samePageUrl(tab.url, expectedUrl))
+  ) {
+    return;
+  }
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(namedError("StepError", "ページの読み込みがタイムアウトしました"));
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      finish(namedError("StepError", "ページの読み込みがタイムアウトしました"));
     }, TAB_LOAD_TIMEOUT_MS);
     function listener(id, info) {
-      if (id === tabId && info.status === "complete") {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+      if (id !== tabId || info.status !== "complete") return;
+      if (!expectedUrl) {
+        finish(null);
+        return;
+      }
+      // 遷移を指示した場合は、遷移先に着いてから完了とする (遷移前の
+      // complete を拾って古いページで開始してしまう競合を防ぐ)。
+      // 想定外の URL に落ちていたら完了とせず、タイムアウトで中止する。
+      chrome.tabs
+        .get(tabId)
+        .then((t) => {
+          if (t && samePageUrl(t.url, expectedUrl)) finish(null);
+        })
+        .catch(() => {});
+    }
+    // 読み込み待ちの間にタブが閉じられたら、タイムアウトを待たずに中止する
+    function onRemoved(removedTabId) {
+      if (removedTabId === tabId) {
+        finish(namedError("StepError", "収集ページのタブが閉じられたため中止しました"));
       }
     }
     chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.onRemoved.addListener(onRemoved);
   });
 }
 
 async function findOrCreateTab(spec) {
   const tabs = await chrome.tabs.query({ url: spec.urlPattern });
-  if (tabs && tabs.length) return tabs[0];
+  if (tabs && tabs.length) {
+    const tab = tabs[0];
+    // 既存タブの再利用時はユーザーの目の前に持ってくる。別ウィンドウで
+    // 開かれたまま再利用すると、収集が進んでいることに気付けず
+    // 「進まない」ように見えるため (実地報告)。
+    // アクティブ化・フォーカスに失敗しても収集自体は続ける。
+    try {
+      await chrome.tabs.update(tab.id, { active: true });
+    } catch (e) {
+      /* フォアグラウンド化できなくても続行する */
+    }
+    try {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch (e) {
+      /* フォアグラウンド化できなくても続行する */
+    }
+    return tab;
+  }
   return chrome.tabs.create({ url: spec.startUrl, active: true });
 }
 
@@ -489,7 +588,21 @@ async function runCatalogStep(source, stepLabel) {
   const spec = JOB_SOURCES[source];
   await setJobStatus({ step: stepLabel, message: spec.label + " のページを開いています…" });
   const tab = await findOrCreateTab(spec);
-  await waitForTabComplete(tab.id);
+  // 再利用したタブが開始 URL と違うページ (クエリ違いも含む) にいる場合は、
+  // 開始 URL へ遷移させてから始める。コレクターは現在のページを起点
+  // (ブックスなら1ページ目) として DOM を読むため、違うページから
+  // 始めると収集内容が壊れる (実地では本棚の最終ページ ?page=34 に
+  // 残っていたタブを再利用して発生した)。
+  let expectedUrl = null;
+  if (tab.url && !samePageUrl(tab.url, spec.startUrl)) {
+    try {
+      await chrome.tabs.update(tab.id, { url: spec.startUrl });
+      expectedUrl = spec.startUrl;
+    } catch (e) {
+      /* 遷移できなければ従来どおり現在のページで進める */
+    }
+  }
+  await waitForTabComplete(tab.id, expectedUrl);
   await sleepMs(TAB_SETTLE_MS);
   // ジョブ ID を発行して登録簿に載せてから LC_START を送る。以後の
   // 再開・取り込み・完了通知はこの ID とタブで照合される。
