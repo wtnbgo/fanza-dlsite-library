@@ -4,8 +4,8 @@
  *
  * 各ソースのボタンは「開いて収集」: サービスワーカーのジョブランナーに
  * 開始を依頼すると、対象ページのタブを開く (既存があれば使う) ところから
- * 収集までを自動で行う。Komiflo は一覧→購入明細→作品詳細の
- * まとめて収集のみ。
+ * 収集までを自動で行う。Komiflo は一覧→購入明細の「まとめて収集」と、
+ * 作品詳細の単独収集 (別ボタン) がある。
  * ジョブの状態は chrome.storage.local の lcJobStatus に記録されるため、
  * ポップアップを開き直しても進捗・結果が分かる。ボタンの有効/無効は
  * lcJobStatus.running に連動させる。
@@ -100,7 +100,9 @@ async function startRun(kind) {
   const msg =
     kind === "komiflo_bundle"
       ? { type: "LC_RUN_KOMIFLO_BUNDLE" }
-      : { type: "LC_RUN_SOURCE", source: kind };
+      : kind === "komiflo_items"
+        ? { type: "LC_RUN_KOMIFLO_ITEMS" }
+        : { type: "LC_RUN_SOURCE", source: kind };
   setRunButtonsEnabled(false);
   setStatus("収集を開始しています…");
   let resp = null;

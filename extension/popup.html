@@ -53,8 +53,11 @@
 
   <div class="source">
     <div class="name">Komiflo</div>
-    <div class="page">購入一覧 → 購入明細 (購入日) → 作品詳細 (未収集分、最大60件) を順に収集します。作品詳細は1件ずつタブを開いて収集し、終わると閉じます</div>
-    <button data-run="komiflo_bundle" type="button">Komiflo まとめて収集（一覧→購入日→作品詳細）</button>
+    <div class="page">購入一覧 → 購入明細 (購入日) を順に収集します。作品詳細は下の別ボタンで、未収集分 (最大60件) を1件ずつタブを開いて収集し、終わると閉じます (1件失敗しても止まりません)</div>
+    <button data-run="komiflo_bundle" type="button">Komiflo まとめて収集（一覧→購入日）</button>
+    <p style="margin: 6px 0 0;">
+      <button data-run="komiflo_items" type="button">Komiflo 作品詳細を収集</button>
+    </p>
   </div>
 
   <p id="force-cancel-row" hidden>

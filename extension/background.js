@@ -291,6 +291,9 @@ const START_RETRY_COUNT = 15; // コンテンツスクリプト未注入への�
 const JOB_STATUS_STALE_MS = 11 * 60 * 1000; // これより古い running は失効扱い
 
 let jobRunning = false;
+// 強制終了されたら立つ。ステップ単位でエラーを飲んで続行するループ
+// (Komiflo 作品詳細) が、強制終了まで飲んでしまわないための判定用。
+let jobCancelRequested = false;
 const doneWaiters = new Map(); // source -> waiter (settle / timer / jobId / tabId / onRemoved)
 
 function sleepMs(ms) {
@@ -424,6 +427,7 @@ async function jobBusy() {
 function tryBeginJob() {
   if (jobRunning) return false;
   jobRunning = true;
+  jobCancelRequested = false;
   return true;
 }
 
@@ -467,6 +471,7 @@ async function runJob(label, body) {
  * 「実行中」のまま固まる状態への対処。2026-12-07 実地報告)。
  */
 async function forceCancelJob() {
+  jobCancelRequested = true;
   for (const waiter of Array.from(doneWaiters.values())) {
     waiter.settle(
       null,
@@ -741,25 +746,56 @@ function startSourceJob(source) {
 
 function startKomifloBundle() {
   runJob("Komiflo まとめて収集", async () => {
-    await runCatalogStep("komiflo", "購入一覧 (1/3)");
-    await runCatalogStep("komiflo_receipt", "購入明細 (2/3)");
-    const store = await getStore();
-    const items = await store.listKomifloPendingDetails(60);
-    let doneCount = 0;
-    for (const item of items) {
-      await setJobStatus({
-        step: "作品詳細 (3/3)",
-        message:
-          "作品詳細 " + (doneCount + 1) + "/" + items.length +
-          ": 「" + item.title + "」",
-      });
+    await runCatalogStep("komiflo", "購入一覧 (1/2)");
+    await runCatalogStep("komiflo_receipt", "購入明細 (2/2)");
+    return (
+      "Komiflo まとめて収集が完了しました (購入一覧・購入明細を取り込みました)。" +
+      "作品詳細は「Komiflo 作品詳細を収集」ボタンから別途収集できます。"
+    );
+  });
+}
+
+/*
+ * Komiflo 作品詳細の収集本体 (単独ジョブ用)。詳細が未収集の作品を
+ * 1件ずつタブで開いて収集する。1件の失敗 (タイムアウト・停止条件・
+ * データなし) でジョブ全体は止めず、件数を数えて次へ進む。
+ * まとめて収集から分離した理由は、実地で1件の固まりがジョブ全体を
+ * 止めてしまったため (2026-12-07)。強制終了された場合は、その時点で
+ * ジョブ自体を中止する (失敗として飲まない)。
+ */
+async function collectKomifloItemDetails() {
+  const store = await getStore();
+  const items = await store.listKomifloPendingDetails(60);
+  let okCount = 0;
+  let failCount = 0;
+  for (const item of items) {
+    if (jobCancelRequested) {
+      throw namedError("StepError", "ジョブが強制終了されました");
+    }
+    await setJobStatus({
+      step: "作品詳細 " + (okCount + failCount + 1) + "/" + items.length,
+      message: "「" + item.title + "」の作品ページを開いて収集中…",
+    });
+    try {
       await runKomifloItemStep(item);
-      doneCount += 1;
+      okCount += 1;
+    } catch (e) {
+      if (jobCancelRequested) throw e;
+      failCount += 1;
+    }
+  }
+  return { total: items.length, okCount, failCount };
+}
+
+function startKomifloItemsJob() {
+  runJob("Komiflo 作品詳細", async () => {
+    const r = await collectKomifloItemDetails();
+    if (r.total === 0) {
+      return "詳細未収集の Komiflo 作品はありません";
     }
     return (
-      "Komiflo まとめて収集が完了しました (購入一覧・購入明細を取り込み、" +
-      "作品詳細 " + doneCount + " 件を収集しました" +
-      (items.length === 0 ? "。詳細の未収集はありませんでした" : "") + ")。"
+      "Komiflo 作品詳細: " + r.okCount + "件取り込み、" + r.failCount + "件失敗" +
+      (r.failCount > 0 ? " (失敗した作品は次回の実行で再試行されます)" : "")
     );
   });
 }
@@ -1002,6 +1038,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       startKomifloBundle();
       sendResponse({ ok: true, message: "Komiflo まとめて収集を開始しました" });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
+    return true;
+  }
+
+  if (msg.type === "LC_RUN_KOMIFLO_ITEMS") {
+    // ポップアップの「Komiflo 作品詳細を収集」。まとめて収集とは別の
+    // 単独ジョブとして、未収集の作品詳細だけを1件ずつ収集する
+    (async () => {
+      if (!isExtensionPageSender(sender)) {
+        deny(sendResponse, "送信元が確認できません");
+        return;
+      }
+      if ((await jobBusy()) || !tryBeginJob()) {
+        sendResponse({ ok: false, message: "別の収集が実行中です" });
+        return;
+      }
+      startKomifloItemsJob();
+      sendResponse({ ok: true, message: "Komiflo 作品詳細の収集を開始しました" });
     })().catch((e) =>
       sendResponse({ ok: false, message: String((e && e.message) || e) })
     );
