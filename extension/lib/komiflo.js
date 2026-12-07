@@ -160,6 +160,28 @@
   }
 
   /*
+   * 明細モーダルのテキスト行が「作品タイトルではない (ノイズ)」かを判定する。
+   * モーダルには見出し・宛名・日付・列見出し・合計系の行・金額・数量が
+   * タイトルと混ざって並ぶため、タイトル抽出ではこれらを除外する。
+   * 対象: 見出し「領収書」、宛名の「様」、発行日 / 購入日を含む行、
+   * 列見出し (商品名 / 数量 / 金額)、合計系ラベル (合計金額 / 小計 /
+   * 合計 / ポイント使用 / ポイント利用 / クーポン / 消費税 / 支払額)、
+   * 円で終わる金額行、数字だけの行 (数量など)、日付らしい行、空行。
+   */
+  const RECEIPT_NOISE_RE =
+    /(発行日|購入日|商品名|数量|金額|合計金額|小計|合計|ポイント使用|ポイント利用|クーポン|消費税|支払額)/;
+
+  function isReceiptNoiseLine(text) {
+    const t = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+    if (!t) return true;
+    if (t === "領収書" || t === "様") return true;
+    if (containsReceiptDate(t)) return true;
+    if (/^[\d,]+$/.test(t)) return true;
+    if (/円$/.test(t)) return true;
+    return RECEIPT_NOISE_RE.test(t);
+  }
+
+  /*
    * 購入一覧のページネーション (mycontents への page= つきリンク) から
    * 最終ページの番号 (0始まり) を求める。該当リンクが1つも無ければ null
    * (呼び出し側は従来の終端判定に委ねる)。
@@ -250,6 +272,7 @@
     extractReceiptDate,
     containsReceiptDate,
     containsDateish,
+    isReceiptNoiseLine,
     buildReceiptDateMap,
     matchReceiptDates,
   };

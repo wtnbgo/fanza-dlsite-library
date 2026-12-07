@@ -180,6 +180,40 @@ test("containsReceiptDate / containsDateish: 日付行と注文行の判定", ()
   assert.equal(K.containsDateish(""), false);
 });
 
+test("isReceiptNoiseLine: モーダルのノイズ行と実タイトルの切り分け", () => {
+  // 金額の行 (円で終わる・合計系ラベルを含む)
+  assert.equal(K.isReceiptNoiseLine("1,806 円"), true);
+  assert.equal(K.isReceiptNoiseLine("（ポイント使用） -726 円"), true);
+  assert.equal(K.isReceiptNoiseLine("合計金額(税込) 2,532 円"), true);
+  // 合計系ラベルだけの行
+  assert.equal(K.isReceiptNoiseLine("合計金額(税込)"), true);
+  assert.equal(K.isReceiptNoiseLine("小計"), true);
+  assert.equal(K.isReceiptNoiseLine("クーポン割引"), true);
+  assert.equal(K.isReceiptNoiseLine("消費税額(税率10%)"), true);
+  assert.equal(K.isReceiptNoiseLine("支払額"), true);
+  // 日付の行 (スラッシュ形式・和文形式とも)
+  assert.equal(K.isReceiptNoiseLine("発行日：2026/12/06"), true);
+  assert.equal(K.isReceiptNoiseLine("購入日：2026/12/06"), true);
+  assert.equal(K.isReceiptNoiseLine("2026 年 12 月 6 日"), true);
+  // 数量などの数字だけの行
+  assert.equal(K.isReceiptNoiseLine("1"), true);
+  assert.equal(K.isReceiptNoiseLine("6"), true);
+  assert.equal(K.isReceiptNoiseLine("1,234"), true);
+  // 見出し・宛名・列見出し
+  assert.equal(K.isReceiptNoiseLine("領収書"), true);
+  assert.equal(K.isReceiptNoiseLine("様"), true);
+  assert.equal(K.isReceiptNoiseLine("商品名"), true);
+  assert.equal(K.isReceiptNoiseLine("数量"), true);
+  assert.equal(K.isReceiptNoiseLine("金額(税込)"), true);
+  // 空行はタイトルではない
+  assert.equal(K.isReceiptNoiseLine(""), true);
+  assert.equal(K.isReceiptNoiseLine("  "), true);
+  assert.equal(K.isReceiptNoiseLine(null), true);
+  // 実タイトルはノイズではない
+  assert.equal(K.isReceiptNoiseLine("【単話】本当の作品タイトル"), false);
+  assert.equal(K.isReceiptNoiseLine("タイトルに数字123が入る作品"), false);
+});
+
 test("buildReceiptDateMap: 同タイトルは最も古い日付、無効な行は無視", () => {
   const map = K.buildReceiptDateMap([
     { title: "作品A", date: "2024/05/01" },

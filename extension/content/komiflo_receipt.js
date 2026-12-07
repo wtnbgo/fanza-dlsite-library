@@ -4,9 +4,12 @@
  *
  * ストア側には購入日が表示されないため、購入日はここで復元する。
  * 注文一覧の各注文について詳細モーダルを開き、注文日と明細内の
- * 全作品タイトルを読み取る。注文日はモーダル内に
- * 「2026 年 12 月 6 日」の和文形式で出る (一覧側は「12 / 6」の
- * 月 / 日のみで、年は区切り行にしか出ないため使わない)。
+ * 全作品タイトルを読み取る。注文日はモーダル内の
+ * 「発行日：2026/12/06」「購入日：2026/12/06」に出る (一覧側は
+ * 「12 / 6」の月 / 日のみで、年は区切り行にしか出ないため使わない)。
+ * モーダルは <main> の外のオーバーレイ層で、role="dialog" や
+ * モーダルらしいクラスが付かないため、見出し「領収書」から辿って
+ * 特定する。閉じる操作は右上の文字なし × アイコンのみ。
  * タイトルはストア側と完全一致するため、{title, date} の列を
  * 内蔵アプリへ送り、タイトル完全一致で komiflo 作品の
  * purchase_date に適用する (同タイトルが複数注文にあれば最も
@@ -138,71 +141,155 @@
     return K.extractReceiptDate(text || "");
   }
 
-  function findModal() {
-    const candidates = document.querySelectorAll(
-      '[role="dialog"], [class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"]'
-    );
-    for (const el of candidates) {
-      if (isVisible(el) && cleanText(el)) return el;
+  // shadow root の境界を越えて親を辿るためのヘルパー
+  function parentOf(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode ? node.getRootNode() : null;
+    return root && root.host ? root.host : null;
+  }
+
+  // node 以下の全文 (open な shadow root の中身を含む) を返す。
+  // モーダルが shadow DOM 内にある場合、通常の textContent では
+  // 境界の外から中身を読めないため、日付の判定にはこちらを使う。
+  function deepText(node) {
+    let text = "";
+    const walk = (n) => {
+      if (!n) return;
+      if (n.nodeType === 3) {
+        text += n.textContent || "";
+        return;
+      }
+      if (n.nodeType !== 1 && n.nodeType !== 9 && n.nodeType !== 11) return;
+      if (n.shadowRoot) walk(n.shadowRoot);
+      for (const child of n.childNodes) walk(child);
+    };
+    walk(node);
+    return text;
+  }
+
+  // root 以下のリーフ要素 (子要素を持たない要素) のテキストを文書順に返す
+  function leafTextsWithin(root) {
+    const texts = [];
+    for (const el of descendantsOf(root)) {
+      if (el.children && el.children.length > 0) continue;
+      const t = cleanText(el);
+      if (t) texts.push(t);
+    }
+    return texts;
+  }
+
+  /*
+   * 明細モーダルを探す。モーダルは <main> の外のオーバーレイ層で、
+   * role="dialog" やモーダルらしいクラスが付かない (実地確認済み)
+   * ため、セレクタでは特定できない。見出し「領収書」を含むリーフ
+   * 要素から祖先を辿り、全テキストから注文日が取れて、タイトル
+   * らしい (ノイズでない) 行が2行以上ある最小の部分木をモーダル
+   * のルートとする。
+   */
+  function findReceiptModal() {
+    for (const el of deepElements()) {
+      if (el.children && el.children.length > 0) continue;
+      if (!cleanText(el).includes("領収書")) continue;
+      if (!isVisible(el)) continue;
+      let node = el;
+      for (let i = 0; i < 12 && node; i++) {
+        if (K.extractReceiptDate(deepText(node))) {
+          const lines = leafTextsWithin(node).filter(
+            (t) => !K.isReceiptNoiseLine(t)
+          );
+          if (lines.length >= 2) return node;
+        }
+        node = parentOf(node);
+      }
     }
     return null;
   }
 
   async function waitForModal() {
-    for (let waited = 0; waited < 8000; waited += 300) {
+    for (let waited = 0; waited < 6000; waited += 300) {
       C.checkCancelled();
-      const modal = findModal();
+      const modal = findReceiptModal();
       if (modal) return modal;
       await C.sleep(300);
     }
     return null;
   }
 
-  async function closeModal(modal) {
-    let closed = false;
-    for (const el of modal.querySelectorAll('a, button, [role="button"], span')) {
-      const t = cleanText(el);
-      if (t === "閉じる" || t === "×" || t === "✕" || /close/i.test(el.getAttribute("class") || "")) {
-        el.click();
-        closed = true;
-        break;
-      }
+  // モーダルから注文日と作品タイトルを読む。タイトルはリーフ要素の
+  // テキストのうち、ノイズ行 (lib/komiflo.js の isReceiptNoiseLine)
+  // でないものを重複なく集める (同じタイトルが複数行に繰り返される
+  // ことがある)。
+  function readModal(root) {
+    const date = K.extractReceiptDate(deepText(root));
+    const titles = [];
+    for (const t of leafTextsWithin(root)) {
+      if (t.length > 200) continue;
+      if (K.isReceiptNoiseLine(t)) continue;
+      if (!titles.includes(t)) titles.push(t);
     }
-    if (!closed) {
-      document.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
-      );
-    }
-    for (let waited = 0; waited < 4000; waited += 300) {
-      if (!findModal()) return;
-      await C.sleep(300);
-    }
+    return { date, titles };
   }
 
-  // モーダル内のテキスト行から作品タイトルらしいものを拾う。
-  // 価格・日付・ラベル・ボタン文言など、タイトルでない行を除外する。
-  const NOT_TITLE_RE =
-    /(¥|円|合計|小計|消費税|注文|購入日|お支払い|ポイント|クーポン|閉じる|タイトル|商品名|作品名|明細|領収|Komiflo|komiflo)/;
-  function titlesInModal(modal) {
-    const titles = [];
-    const push = (text) => {
-      const t = (text || "").replace(/\s+/g, " ").trim();
-      if (!t || t.length > 200) return;
-      // 注文日の行 (和文形式・スラッシュ形式とも) はタイトルではない
-      if (K.containsReceiptDate(t) || NOT_TITLE_RE.test(t)) return;
-      if (!titles.includes(t)) titles.push(t);
-    };
-    const items = modal.querySelectorAll(
-      'li, [class*="item"], [class*="Item"], [class*="title"], [class*="Title"], tr'
-    );
-    for (const el of items) {
-      if (el.children.length <= 3) push(el.textContent);
+  /*
+   * モーダルを閉じる。閉じる操作は右上の文字なし × アイコンだけで、
+   * グリフが文字としての「×」とは限らない (アイコンフォント)。
+   * 候補は「テキストが空か1文字のグリフで、クリックできる要素」
+   * とし、close / icon 系のクラスを優先、次に文書順の逆順に試す。
+   * クリックのたびにモーダルが消えたか確認する。全部外れたら
+   * Escape キーを送る。閉じられたかを返す (呼び出し側は、閉じ
+   * られなくても次の注文へ進む。次の「詳細」クリックでモーダルは
+   * 差し替わることが実地で確認できている)。
+   */
+  async function closeModal(root) {
+    const classMatched = [];
+    const others = [];
+    for (const el of descendantsOf(root)) {
+      const t = cleanText(el);
+      if (t && !/^[\s×✕✖xX]$/.test(t)) continue;
+      // 表紙画像へのリンクなど、クリックで遷移する要素は候補にしない
+      if (el.querySelector && el.querySelector("img")) continue;
+      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      const cls = (el.getAttribute && el.getAttribute("class")) || "";
+      const classMatch = /close|icon/i.test(cls);
+      let cursorPointer = false;
+      try {
+        cursorPointer = window.getComputedStyle(el).cursor === "pointer";
+      } catch (e) {
+        /* スタイルが取れない要素は他の手がかりで判定する */
+      }
+      const clickable =
+        tag === "a" ||
+        tag === "button" ||
+        (el.getAttribute && el.getAttribute("role") === "button") ||
+        classMatch ||
+        cursorPointer;
+      if (!clickable) continue;
+      (classMatch ? classMatched : others).push(el);
     }
-    if (!titles.length) {
-      // 構造から拾えなければ、モーダル全文を行に割って拾う
-      for (const line of (modal.innerText || "").split("\n")) push(line);
+    const candidates = [...classMatched.reverse(), ...others.reverse()];
+    for (const el of candidates) {
+      el.click();
+      for (let waited = 0; waited < 2000; waited += 300) {
+        if (!findReceiptModal()) return true;
+        await C.sleep(300);
+      }
     }
-    return titles;
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      document.dispatchEvent(
+        new KeyboardEvent(type, {
+          key: "Escape",
+          code: "Escape",
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    }
+    for (let waited = 0; waited < 2000; waited += 300) {
+      if (!findReceiptModal()) return true;
+      await C.sleep(300);
+    }
+    return false;
   }
 
   async function collect() {
@@ -243,8 +330,9 @@
         modalMissing += 1;
         continue;
       }
-      const date = dateIn(modal.textContent) || rowDate;
-      const titles = titlesInModal(modal);
+      const read = readModal(modal);
+      const date = read.date || rowDate;
+      const titles = read.titles;
       if (date && titles.length) {
         for (const title of titles) pairs.push({ title, date });
         orders += 1;
@@ -257,6 +345,8 @@
         "購入明細 " + (i + 1) + "件目を処理… (タイトル " + pairs.length + "件)",
         pairs.length
       );
+      // 閉じられなくても次の注文へ進む (次の「詳細」クリックで
+      // モーダルは差し替わり、毎回 findReceiptModal で取り直す)
       await closeModal(modal);
       await C.pace(900);
     }
