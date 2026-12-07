@@ -21,6 +21,11 @@ GitHub リポジトリ: `wtnbgo/fanza-dlsite-library`（このリポジトリ自
    収集した目録はそのままアプリへ取り込まれます。データは Chrome
    プロファイル内の IndexedDB に保存されます。詳細は
    `extension/README.md` を参照してください。
+
+   ![拡張内蔵版の蔵書アプリ（一覧・密グリッド表示）](docs/images/extension-library.png)
+
+   拡張内蔵版の蔵書アプリ画面 (一覧・密グリッド表示)。表紙・タイトル・
+   著者名などの作品情報はモザイク処理済みです。
 2. **Space 版**
    Muse の Screen (Space) 上の web アプリで、作者自身の Muse 用に
    最初に構築した実装です。引き続き維持されますが、位置づけは
