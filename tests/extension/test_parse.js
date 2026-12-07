@@ -235,6 +235,26 @@ test("販売停止ページは NotFoundError", () => {
   );
 });
 
+test("DLsite: 販売終了 (404) ページは NotFoundError", () => {
+  // 実ページ (RJ021144 / VJ002318) の形: <title> と見出しに
+  // 「この作品は現在販売されていません」が出て、SSR ペイロードは無い
+  const html =
+    "<html><head><title>エラー: この作品は現在販売されていません</title></head>" +
+    '<body><p class="p-errorPc__title">この作品は現在販売されていません</p></body></html>';
+  assert.throws(
+    () => P.parseDlsite(html),
+    (e) =>
+      e.name === "NotFoundError" && /商品ページが存在しませんでした/.test(e.message)
+  );
+});
+
+test("DLsite: 目印の無いペイロード無しページは FetchError のまま", () => {
+  assert.throws(
+    () => P.parseDlsite("<html><body></body></html>"),
+    (e) => e.name === "FetchError" && e.name !== "NotFoundError"
+  );
+});
+
 /* ---- 監査 B2: パーサの安全性 (上限・メモ化) ---- */
 
 const parseLib = require("../../extension/lib/parse.js");

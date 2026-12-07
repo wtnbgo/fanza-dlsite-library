@@ -35,7 +35,12 @@
     }
     if (
       host === "www.dlsite.com" &&
-      (path.startsWith("/maniax/work/") || path.startsWith("/pro/work/"))
+      (path.startsWith("/maniax/work/") ||
+        path.startsWith("/pro/work/") ||
+        // 作品によっては maniax から新セクションへ移転している
+        // (VR 作品は /aix/、アプリ作品は /app/ へ 301 リダイレクト)
+        path.startsWith("/aix/work/") ||
+        path.startsWith("/app/work/"))
     ) {
       return "dlsite";
     }
@@ -123,7 +128,11 @@
         } catch (e) {
           if (e && e.name === "NotFoundError") {
             finishStep(
-              itemFail("作品ページが見つかりませんでした (販売停止等の可能性があります)", true)
+              itemFail(
+                e.message ||
+                  "作品ページが見つかりませんでした (販売停止等の可能性があります)",
+                true
+              )
             );
             return;
           }

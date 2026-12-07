@@ -70,6 +70,14 @@
     "ページが見つかりませんでした",
   ];
 
+  /*
+   * DLsite の販売終了・削除済み作品ページ (HTTP 404) の目印。
+   * <title>エラー: この作品は現在販売されていません</title> と
+   * 本文の見出しに出る文言で、汎用の NOT_FOUND_MARKERS には当たらず、
+   * SSR ペイロードも無い (実ページ RJ021144 / VJ002318 で確認)。
+   */
+  const DLSITE_NOT_FOUND_MARKERS = ["この作品は現在販売されていません"];
+
   const JST_OFFSET_SEC = 9 * 3600;
 
   /* ---- 共通ヘルパー ---- */
@@ -493,8 +501,11 @@
   function parseDlsite(html) {
     const payload = dlsitePayload(html);
     if (payload === null) {
-      if (NOT_FOUND_MARKERS.some((marker) => html.includes(marker))) {
-        throw new NotFoundError("作品ページが見つかりません (DLsite)");
+      if (
+        NOT_FOUND_MARKERS.some((marker) => html.includes(marker)) ||
+        DLSITE_NOT_FOUND_MARKERS.some((marker) => html.includes(marker))
+      ) {
+        throw new NotFoundError("商品ページが存在しませんでした (DLsite)");
       }
       throw new FetchError("作品データ (SSR ペイロード) が見つかりませんでした");
     }
@@ -584,6 +595,7 @@
     NotFoundError,
     CAPTCHA_MARKERS,
     NOT_FOUND_MARKERS,
+    DLSITE_NOT_FOUND_MARKERS,
     MAX_HTML_LENGTH,
     MAX_RESOLVE_DEPTH,
     MAX_RESOLVE_NODES,
