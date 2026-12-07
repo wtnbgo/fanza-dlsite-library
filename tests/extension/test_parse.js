@@ -235,6 +235,21 @@ test("販売停止ページは NotFoundError", () => {
   );
 });
 
+test("DMM: 情報撤去ページは NotFoundError (同人・ブックス共通)", () => {
+  // 実地確認 (2026-12-07 FANZA同人): 作品情報が消えた作品の詳細ページは
+  // 詳細表が無く、この文言だけが表示される
+  const html =
+    "<html><body><p>有効なコンテンツを見つけることができませんでした。</p></body></html>";
+  for (const parse of [P.parseDoujin, P.parseBooks]) {
+    assert.throws(
+      () => parse(html),
+      (e) =>
+        e.name === "NotFoundError" &&
+        /作品ページが見つかりません \(DMM\)/.test(e.message)
+    );
+  }
+});
+
 test("DLsite: 販売終了 (404) ページは NotFoundError", () => {
   // 実ページ (RJ021144 / VJ002318) の形: <title> と見出しに
   // 「この作品は現在販売されていません」が出て、SSR ペイロードは無い
