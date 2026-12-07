@@ -84,6 +84,39 @@
     return workAnchors().length > 0;
   }
 
+  // 要素内に含まれる作品 ID の種類数 (重複リンクは1件として数える)
+  function countWorkIds(node) {
+    if (!node.querySelectorAll) return 1;
+    const ids = new Set();
+    for (const link of node.querySelectorAll("a[href]")) {
+      const mm = (link.getAttribute("href") || "").match(WORK_RE);
+      if (mm) ids.add(mm[1].replace(/^[a-z]{2}/i, (p) => p.toUpperCase()));
+    }
+    return ids.size;
+  }
+
+  /*
+   * 作品カードのコンテナを決める。祖先を遡るが、別の作品を含む
+   * 階層へは決して入らない (入った時点で打ち切り、その手前を使う)。
+   * 旧実装は「img を含む最初の祖先」まで無条件に遡っていたため、
+   * ゲームカテゴリのリスト表示のように行内にサムネイルが無い
+   * 構造では複数作品をまたぐ共有コンテナまで行き過ぎ、最初の
+   * 作品のサークル名が全作品に伝播した (2026-12-07 の事故)。
+   * カード境界が見つからずアンカー自身で止まる場合は、その範囲
+   * で取れる項目だけを取り、サークル名は空のままにする
+   * (他作品のものを借りない。作品ページからの詳細収集で直る)。
+   */
+  function singleWorkContainer(a) {
+    let container = a;
+    for (let i = 0; i < 12 && container.parentElement; i++) {
+      if (container.querySelector && container.querySelector("img")) break;
+      const parent = container.parentElement;
+      if (countWorkIds(parent) > 1) break;
+      container = parent;
+    }
+    return container;
+  }
+
   function extractCategory(cat, rows) {
     for (const a of workAnchors()) {
       const href = a.getAttribute("href") || "";
@@ -94,16 +127,19 @@
       const workId = m[1].replace(/^[a-z]{2}/i, (p) => p.toUpperCase());
       if (rows[workId]) continue;
 
-      let container = a;
-      for (let i = 0; i < 6 && container.parentElement; i++) {
-        if (container.querySelector && container.querySelector("img")) break;
-        container = container.parentElement;
-      }
+      const container = singleWorkContainer(a);
       const img = container.querySelector ? container.querySelector("img") : null;
 
+      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
+      // 最後にリンクテキスト。テキスト由来のものは末尾に種別ラベルが
+      // 独立セグメントで混入することがあるため、lib/dlsite.js の
+      // cleanTitleText で整形する (alt はそのまま使う)
+      const cleanTitle = (window.__lcDlsite && window.__lcDlsite.cleanTitleText) ||
+        ((s) => String(s || "").trim());
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
-      if (!title) title = (a.getAttribute("title") || a.textContent || "").trim();
+      if (!title) title = cleanTitle(a.getAttribute("title") || "");
+      if (!title) title = cleanTitle(a.textContent || "");
 
       // サークル名: circle/maker 系要素・リンクを優先し、無ければ行テキストから拾う
       let creator = "";

@@ -196,6 +196,41 @@ chrome.runtime.onStartup.addListener(() => {
 });
 runBooksCreatorRepair();
 
+/*
+ * DLsite のサークル名伝播の修復 (Play のゲームカテゴリ収集で
+ * 1作品のサークル名が他の作品にも記録された行を、本来の所有者
+ * RJ01702695 を除いて空欄に戻す)。他の修復パスと同じタイミング
+ * (インストール/更新時・ブラウザ起動時・ワーカー起動時) に
+ * 走らせる。冪等 (ワーカーの寿命内では1回だけ実行)。
+ */
+let dlsiteCreatorRepairPromise = null;
+function runDlsiteCreatorRepair() {
+  if (!dlsiteCreatorRepairPromise) {
+    dlsiteCreatorRepairPromise = (async () => {
+      try {
+        const store = await getStore();
+        const r = await store.repairDlsiteCreatorPropagation();
+        if (r.updated > 0) {
+          console.info(
+            "[lc-dlsite] 伝播したサークル名 (ろたたた!) を空欄に戻しました: " + r.updated + "件"
+          );
+        }
+      } catch (e) {
+        console.error("[lc-dlsite]", e);
+      }
+    })();
+  }
+  return dlsiteCreatorRepairPromise;
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  runDlsiteCreatorRepair();
+});
+chrome.runtime.onStartup.addListener(() => {
+  runDlsiteCreatorRepair();
+});
+runDlsiteCreatorRepair();
+
 /* ---- 「開いて収集」ジョブランナー ----
  *
  * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、

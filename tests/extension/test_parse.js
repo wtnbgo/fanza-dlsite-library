@@ -203,6 +203,8 @@ test("dlsite RJ316880", (t) => {
   const result = P.parseDlsite(html);
   assert.equal(result.release_date, "2021-02-13");
   assert.equal(result.series, "セックススマートフォン");
+  // メーカーは SSR ペイロードの work.maker.maker_name が正
+  assert.equal(result.creator, "かみか堂");
   assert.equal(result.page_count, null); // DLsite では収集対象外
   // このフィクスチャは地域制限のある表示で取得されたため、
   // ジャンルデータが含まれていない (国内向け表示では取れる想定)
@@ -266,6 +268,38 @@ test("DLsite パーサ: 共有参照の DAG はメモ化で線形に解ける", 
   const result = parseLib.parseBySource("dlsite", html);
   assert.equal(result.release_date, "2020-01-01");
   assert.ok(Date.now() - started < 5000, "メモ化されていれば即座に終わる");
+});
+
+test("DLsite パーサ: creator はペイロードの maker.maker_name から取る", () => {
+  const payload = [
+    { product_id: 1, release_date: 2, maker: 3 },
+    "RJ123456",
+    "2020-01-01",
+    { maker_id: 4, maker_name: 5 },
+    "RG00001",
+    "テストサークル",
+  ];
+  const result = parseLib.parseBySource("dlsite", dlsiteHtml(JSON.stringify(payload)));
+  assert.equal(result.creator, "テストサークル");
+  assert.equal(result.release_date, "2020-01-01");
+});
+
+test("DLsite パーサ: creator のフォールバックは情報表のラベルから取る", () => {
+  const payload = [{ product_id: 1, release_date: 2 }, "RJ123456", "2020-01-01"];
+  const base = dlsiteHtml(JSON.stringify(payload));
+  const withCircle = base.replace(
+    "</body>",
+    "<table><tr><th>サークル名</th><td><a href=\"/maniax/circle/profile/=/maker_id/RG00002.html\">表のサークル</a></td></tr></table></body>"
+  );
+  assert.equal(parseLib.parseBySource("dlsite", withCircle).creator, "表のサークル");
+  const withBrand = base.replace(
+    "</body>",
+    "<table><tr><th>ブランド</th><td>表のブランド</td></tr></table></body>"
+  );
+  assert.equal(parseLib.parseBySource("dlsite", withBrand).creator, "表のブランド");
+  // どちらも無ければ creator は付かない
+  const bare = parseLib.parseBySource("dlsite", base);
+  assert.ok(!("creator" in bare));
 });
 
 test("DLsite パーサ: 入れ子が深すぎるペイロードは FetchError", () => {

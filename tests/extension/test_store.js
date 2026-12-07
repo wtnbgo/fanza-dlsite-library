@@ -495,6 +495,63 @@ test("repairBooksCreatorPlaceholders: 販売終了 / 未購入続刊あり / ---
   assert.equal(r2.updated, 0);
 });
 
+test("applyEnrichResult: DLsite の creator は作品ページのメーカーで上書きする", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "伝播した作品", creator: "ろたたた!", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "通常の作品", creator: "既存サークル", category: "book", purchase_date: "" },
+  ]);
+  // 誤った creator は作品ページの値で上書きされる
+  const badKey = model.workKey("dlsite", "RJ000001");
+  await store.applyEnrichResult(badKey, { creator: "正しいサークル", release_date: "2020-01-01" });
+  assert.equal((await store.getWork(badKey)).creator, "正しいサークル");
+  // creator が取れていない結果では既存値を消さない
+  const okKey = model.workKey("dlsite", "RJ000002");
+  await store.applyEnrichResult(okKey, { release_date: "2020-01-01" });
+  assert.equal((await store.getWork(okKey)).creator, "既存サークル");
+});
+
+test("repairDlsiteCreatorPropagation: ろたたた! は所有者 RJ01702695 以外を空欄に戻す (冪等)", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  const seed = async (source, workId, creator) => {
+    await backend.put("works", {
+      key: model.workKey(source, workId),
+      source,
+      work_id: workId,
+      title: "タイトル " + workId,
+      creator,
+      category: "game",
+      purchase_date: null,
+      cover_url: "",
+      detail_url: "",
+      release_date: null,
+      meta_tags: [],
+      extra: {},
+      enriched_at: null,
+      read_status: "未読",
+      note: "",
+      publisher: "",
+      label: "",
+    });
+  };
+  await seed("dlsite", "RJ01702695", "ろたたた!"); // 正規の所有者: 残す
+  await seed("dlsite", "RJ000002", "ろたたた!"); // 伝播した行: 空欄に戻す
+  await seed("dlsite", "RJ000003", "別のサークル"); // 無関係な行: 触らない
+  await seed("fanza_books", "b1", "ろたたた!"); // DLsite 以外: 触らない
+
+  const r1 = await store.repairDlsiteCreatorPropagation();
+  assert.equal(r1.updated, 1);
+  assert.equal((await store.getWork(model.workKey("dlsite", "RJ01702695"))).creator, "ろたたた!");
+  assert.equal((await store.getWork(model.workKey("dlsite", "RJ000002"))).creator, "");
+  assert.equal((await store.getWork(model.workKey("dlsite", "RJ000003"))).creator, "別のサークル");
+  assert.equal((await store.getWork(model.workKey("fanza_books", "b1"))).creator, "ろたたた!");
+
+  // 冪等: 2回目は変更なし
+  const r2 = await store.repairDlsiteCreatorPropagation();
+  assert.equal(r2.updated, 0);
+});
+
 test("repairPublisherLabelFields: extra の値を基本情報へ引き上げる (冪等)", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);

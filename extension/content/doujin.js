@@ -77,6 +77,37 @@
     return "";
   }
 
+  // 要素内に含まれるアイテム ID の種類数 (重複リンクは1件として数える)
+  function countItemIds(node) {
+    if (!node.querySelectorAll) return 1;
+    const ids = new Set();
+    for (const link of node.querySelectorAll("a[href]")) {
+      const mm = (link.getAttribute("href") || "").match(PRODUCT_ID_RE);
+      if (mm) ids.add(mm[1].toLowerCase());
+    }
+    return ids.size;
+  }
+
+  /*
+   * アイテムコンテナを決める。祖先を遡るが、別のアイテムを含む
+   * 階層へは決して入らない (入った時点で打ち切り、その手前を使う)。
+   * 共有コンテナまで遡ると、最初のアイテムのサークル名が他の
+   * アイテムへ伝播する (DLsite 収集で実際に起きた 2026-12-07 の
+   * 事故と同型のため、こちらも同じ防御に揃える)。
+   */
+  function singleItemContainer(a) {
+    let container = a;
+    for (let i = 0; i < 12 && container.parentElement; i++) {
+      const hasImg = container.querySelector && container.querySelector("img");
+      const hasLabel = container.querySelector && container.querySelector('[class*="icon"], [class*="label"], [class*="type"], [class*="format"]');
+      if (hasImg || hasLabel) break;
+      const parent = container.parentElement;
+      if (countItemIds(parent) > 1) break;
+      container = parent;
+    }
+    return container;
+  }
+
   function extractItems(rows) {
     for (const a of itemAnchors()) {
       const href = a.getAttribute("href") || "";
@@ -87,14 +118,8 @@
       const workId = m[1].toLowerCase();
       if (rows.has(workId)) continue;
 
-      // アイテムコンテナ (画像か形式ラベルを含む階層まで遡る)
-      let container = a;
-      for (let i = 0; i < 6 && container.parentElement; i++) {
-        const hasImg = container.querySelector && container.querySelector("img");
-        const hasLabel = container.querySelector && container.querySelector('[class*="icon"], [class*="label"], [class*="type"], [class*="format"]');
-        if (hasImg || hasLabel) break;
-        container = container.parentElement;
-      }
+      // アイテムコンテナ (この作品だけを含む階層まで遡る)
+      const container = singleItemContainer(a);
       const img = container.querySelector ? container.querySelector("img") : null;
 
       let title = "";

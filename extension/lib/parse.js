@@ -18,6 +18,8 @@
  * - DLsite: 作品ページの SSR ペイロード (devalue 形式) を解決する。
  *   発売日は release_date (Unix 時刻)、シリーズは title.title_name、
  *   ジャンルは genres の genre_name 群 (custom_genres は混入物なので使わない)。
+ *   メーカー (creator) は work.maker.maker_name を第一とし、取れない
+ *   場合は情報表のラベル (サークル名 / ブランド / メーカー / 社名) から拾う。
  *   page_count は構造化されていないため対象外。
  *
  * 項目が欠けていても例外にせず、取れた項目だけを返す。全項目が空の場合のみ
@@ -441,6 +443,29 @@
     return [];
   }
 
+  /*
+   * 情報表 (th/dt + td/dd) からメーカー名を拾うフォールバック。
+   * 現在の作品ページではメーカーは SSR ペイロード側に出るため
+   * (フィクスチャ dlsite_RJ316880 で確認)、表に出る旧形式向け。
+   */
+  const DLSITE_MAKER_LABELS = ["サークル名", "ブランド", "メーカー", "社名"];
+
+  function dlsiteMakerFromTable(html) {
+    for (const label of DLSITE_MAKER_LABELS) {
+      const re = new RegExp(
+        "<(?:th|dt)[^>]*>\\s*" +
+          label +
+          "\\s*</(?:th|dt)>\\s*<(?:td|dd)[^>]*>([\\s\\S]{0,5000}?)</(?:td|dd)>"
+      );
+      const m = re.exec(html);
+      if (m) {
+        const text = textOf(m[1]);
+        if (text) return text;
+      }
+    }
+    return null;
+  }
+
   function parseDlsite(html) {
     const payload = dlsitePayload(html);
     if (payload === null) {
@@ -474,6 +499,21 @@
     }
     if (result.series === null) {
       result.series = seriesFromJsonLd(html);
+    }
+    // メーカー (サークル名 / ブランド名) は作品ページのデータが正。
+    // ペイロードの work.maker.maker_name を第一とし (フィクスチャ
+    // dlsite_RJ316880 で maker_name = 「かみか堂」を確認)、取れない
+    // 場合は情報表のラベルから拾う
+    const maker = work.maker;
+    if (maker && typeof maker === "object" && !Array.isArray(maker)) {
+      const name = maker.maker_name;
+      if (typeof name === "string" && name.trim()) {
+        result.creator = name.trim();
+      }
+    }
+    if (!result.creator) {
+      const fromTable = dlsiteMakerFromTable(html);
+      if (fromTable) result.creator = fromTable;
     }
     result.meta_tags = dlsiteGenres(resolve, payload, html);
     return requireAny(result, "DLsite");

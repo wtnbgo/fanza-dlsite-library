@@ -467,6 +467,34 @@
       return { scanned: works.length, updated };
     }
 
+    /*
+     * DLsite のサークル名伝播の修復 (一回きり・冪等)。
+     * Play のゲームカテゴリ収集でカード境界の判定を誤り、共有
+     * コンテナの最初の作品のサークル名「ろたたた!」が他のゲーム
+     * 作品にも記録された (2026-12-07 の事故)。「ろたたた!」は
+     * RJ01702695 の正規のサークル名 (検証済み目録で確認) なので
+     * その作品だけは残し、他の DLsite 行でサークル名がちょうど
+     * この文言のものは空欄に戻す。空欄になった作品は、詳細収集で
+     * 作品ページのメーカー情報から正しい値に上書きされる。
+     * 戻り値: { scanned, updated }
+     */
+    const DLSITE_PROPAGATED_CREATOR = "ろたたた!";
+    const DLSITE_PROPAGATED_CREATOR_OWNER = "RJ01702695";
+
+    async function repairDlsiteCreatorPropagation() {
+      const works = await allWorks();
+      let updated = 0;
+      for (const w of works) {
+        if (w.source !== "dlsite") continue;
+        if (w.work_id === DLSITE_PROPAGATED_CREATOR_OWNER) continue;
+        if (w.creator === DLSITE_PROPAGATED_CREATOR) {
+          await backend.put("works", { ...w, creator: "" });
+          updated += 1;
+        }
+      }
+      return { scanned: works.length, updated };
+    }
+
     async function restoreShelves(shelves) {
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
@@ -1096,6 +1124,13 @@
       if (rec.source === "fanza_books" && parsed.creator && !rec.creator) {
         rec.creator = String(parsed.creator);
       }
+      // DLsite は作品ページのメーカー情報が正なので、取れた場合は
+      // 既存の creator より優先して上書きする (Play 一覧のカード境界を
+      // 誤ると他作品のメーカーが伝播するため。2026-12-07 の事故対応。
+      // ブックスの「空欄だけ埋める」規則とは別扱い)
+      if (rec.source === "dlsite" && parsed.creator) {
+        rec.creator = String(parsed.creator);
+      }
       // 出版社・レーベルは基本情報フィールドとして適用する
       if (parsed.publisher) rec.publisher = String(parsed.publisher);
       if (parsed.label) rec.label = String(parsed.label);
@@ -1239,6 +1274,7 @@
       repairKomifloEnrichedMarks,
       repairPublisherLabelFields,
       repairBooksCreatorPlaceholders,
+      repairDlsiteCreatorPropagation,
       importCsvText,
       importJsonText,
       restoreShelves,
