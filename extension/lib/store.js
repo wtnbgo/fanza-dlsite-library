@@ -359,6 +359,34 @@
       return { scanned: works.length, updated };
     }
 
+    /*
+     * Komiflo の「収集済み」マーク (enriched_at) の一回きりの修復パス。
+     * 旧コレクターは作品ページの描画完了判定に og:image を使って
+     * いたため、詳細セクション (配信開始日・作品情報・タグ) が描画
+     * される前に表紙だけを読み取り、発売日・タグ・extra が全て空の
+     * まま enriched_at が付いた行が残った (2026-12-07 実地)。
+     * そのような行 (komiflo かつ enriched_at あり、かつ release_date
+     * 空・meta_tags 空・extra 空) は実際には何も収集できていない
+     * ので、enriched_at を外して詳細未収集に戻す。冪等: 条件に
+     * 当たらなくなった行には触らない。
+     * 戻り値: { scanned, updated }
+     */
+    async function repairKomifloEnrichedMarks() {
+      const works = await allWorks();
+      let updated = 0;
+      for (const w of works) {
+        if (w.source !== "komiflo" || !w.enriched_at) continue;
+        const noRelease = !w.release_date;
+        const noTags = !w.meta_tags || w.meta_tags.length === 0;
+        const noExtra = !w.extra || Object.keys(w.extra).length === 0;
+        if (noRelease && noTags && noExtra) {
+          await backend.put("works", { ...w, enriched_at: null });
+          updated += 1;
+        }
+      }
+      return { scanned: works.length, updated };
+    }
+
     async function restoreShelves(shelves) {
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
@@ -975,7 +1003,8 @@
     /*
      * Komiflo の詳細未収集の作品一覧 (作品ページ収集ジョブ用)。
      * Komiflo の詳細はバックグラウンド fetch では取れないため、
-     * 購入一覧からのページ内ツアー (content/komiflo.js) で収集する。
+     * ワーカーがタブで作品ページを順に開き、描画済みページ上の
+     * コンテンツスクリプト (content/komiflo.js) が収集する。
      * その対象を
      * 実効日 (購入日 ?? 取り込み日) の新しい順に最大 limit 件返す。
      * 開く URL は保存済み detail_url をそのまま使わず、検証済みの
@@ -1014,6 +1043,7 @@
       listSyncRuns,
       importRows,
       upgradeCoverUrls,
+      repairKomifloEnrichedMarks,
       importCsvText,
       importJsonText,
       restoreShelves,

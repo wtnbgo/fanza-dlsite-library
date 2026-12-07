@@ -813,6 +813,79 @@ test("upgradeCoverUrls: 保存済みの小さい表紙だけを原寸に書き�
   assert.equal(r2.updated, 0);
 });
 
+test("repairKomifloEnrichedMarks: 詳細が空のまま収集済みの Komiflo だけを未収集に戻す", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  const NOW = "2026-12-07T00:00:00.000Z";
+  // 取り込み時の正規化を経ていない旧レコードを直接 seed する
+  const seed = async (source, workId, extra = {}) => {
+    await backend.put("works", {
+      key: model.workKey(source, workId),
+      source,
+      work_id: workId,
+      title: "タイトル " + workId,
+      creator: "",
+      category: "book",
+      purchase_date: null,
+      cover_url: "https://t.komiflo.com/contents/x.jpg",
+      detail_url: "https://store.komiflo.com/item/" + workId,
+      release_date: null,
+      meta_tags: [],
+      extra: {},
+      enriched_at: null,
+      read_status: "未読",
+      note: "",
+      ...extra,
+    });
+  };
+  // 修復対象: enriched_at ありで発売日・タグ・extra が全て空
+  await seed("komiflo", "1001", { enriched_at: NOW });
+  // 対象外: 発売日が入っている
+  await seed("komiflo", "1002", { enriched_at: NOW, release_date: "2026-01-01" });
+  // 対象外: タグが入っている
+  await seed("komiflo", "1003", { enriched_at: NOW, meta_tags: ["タグ"] });
+  // 対象外: extra が入っている
+  await seed("komiflo", "1004", { enriched_at: NOW, extra: { "ページ数": "24" } });
+  // 対象外: もともと未収集
+  await seed("komiflo", "1005", {});
+  // 対象外: 他ソース (同じく空でも触らない)
+  await seed("fanza_books", "b1", { enriched_at: NOW });
+
+  const r1 = await store.repairKomifloEnrichedMarks();
+  assert.equal(r1.scanned, 6);
+  assert.equal(r1.updated, 1);
+
+  const fixed = await store.getWork(model.workKey("komiflo", "1001"));
+  assert.equal(fixed.enriched_at, null);
+  // 他の項目は触らない
+  assert.equal(fixed.title, "タイトル 1001");
+  assert.equal(fixed.cover_url, "https://t.komiflo.com/contents/x.jpg");
+
+  for (const [source, id] of [
+    ["komiflo", "1002"],
+    ["komiflo", "1003"],
+    ["komiflo", "1004"],
+    ["fanza_books", "b1"],
+  ]) {
+    const w = await store.getWork(model.workKey(source, id));
+    assert.equal(w.enriched_at, NOW, source + "/" + id + " は対象外");
+  }
+  const plain = await store.getWork(model.workKey("komiflo", "1005"));
+  assert.equal(plain.enriched_at, null);
+
+  // 修復された作品は詳細未収集の対象に戻る
+  const pending = await store.listKomifloPendingDetails(60);
+  assert.deepEqual(
+    pending.map((p) => p.work_id).sort(),
+    ["1001", "1005"]
+  );
+
+  // 冪等: 2回目は変更なし
+  const r2 = await store.repairKomifloEnrichedMarks();
+  assert.equal(r2.scanned, 6);
+  assert.equal(r2.updated, 0);
+});
+
 test("Komiflo work_id 移行: 同タイトルの旧 ID 行が正しい ID へ移る", async () => {
   const store = newStore();
   // 旧コレクターが取り込んだ、ビューア ID を work_id にした行
