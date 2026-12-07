@@ -27,8 +27,71 @@
   }
 
   // 実行状態 (ソースごとに1つだけ走る)
-  const state = { running: false, cancelled: false };
+  // jobId はサービスワーカーが LC_START で発行したジョブ ID。再開・
+  // 取り込み・完了通知の照合に使う (lib/jobstate.js 参照)。
+  const state = { running: false, cancelled: false, jobId: null };
   window.__lcState = state;
+
+  /*
+   * コレクタージョブ状態 (chrome.storage.session 上) へのアクセス。
+   * ページ自身の sessionStorage には置かない (サイト側スクリプトから
+   * 偽造できないようにするため)。lib/jobstate.js が無い文脈では null。
+   */
+  let jobStateInstance = null;
+  function jobState() {
+    if (!window.__lcJobState || !window.__lcJobState.createJobState) return null;
+    if (!jobStateInstance) {
+      try {
+        jobStateInstance = window.__lcJobState.createJobState(chrome.storage.session);
+      } catch (e) {
+        return null;
+      }
+    }
+    return jobStateInstance;
+  }
+
+  /*
+   * 保存済みジョブがサービスワーカーの登録簿でまだ有効かを確認する。
+   * 再開はこの確認を通った場合だけ行う。
+   */
+  function checkJob(source, jobId) {
+    return new Promise((resolve) => {
+      if (!jobId) {
+        resolve(false);
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage({ type: "LC_JOB_CHECK", source, jobId }, (resp) => {
+          resolve(!(chrome.runtime.lastError || !resp || !resp.ok));
+        });
+      } catch (e) {
+        resolve(false);
+      }
+    });
+  }
+
+  /*
+   * 収集済み行を、正規の列だけを持つ新しいオブジェクトに作り直す。
+   * finish 時に保存済みオブジェクトをそのまま転送せず、想定外の項目
+   * (既読状態やタグ等) が取り込みに紛れ込まないようにする。
+   */
+  function rebuildRows(rows, source) {
+    const out = [];
+    for (const r of rows || []) {
+      if (!r || typeof r !== "object") continue;
+      out.push({
+        source,
+        work_id: String(r.work_id || ""),
+        title: String(r.title || ""),
+        creator: String(r.creator || ""),
+        category: String(r.category || ""),
+        purchase_date: String(r.purchase_date || ""),
+        cover_url: String(r.cover_url || ""),
+        detail_url: String(r.detail_url || ""),
+      });
+    }
+    return out;
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -235,6 +298,8 @@
   }
 
   function saveResult(result) {
+    // ワーカー側の LC_DONE 照合用に、実行中ジョブの ID を結果へ含める
+    if (result && state.jobId && !result.jobId) result.jobId = state.jobId;
     try {
       chrome.storage.local.set({ lcLastResult: result });
     } catch (e) {
@@ -256,10 +321,13 @@
   function importRows(rows) {
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage({ type: "LC_IMPORT_ROWS", rows }, (resp) => {
-          if (chrome.runtime.lastError || !resp || !resp.ok) resolve(null);
-          else resolve(resp);
-        });
+        chrome.runtime.sendMessage(
+          { type: "LC_IMPORT_ROWS", rows, jobId: state.jobId || null },
+          (resp) => {
+            if (chrome.runtime.lastError || !resp || !resp.ok) resolve(null);
+            else resolve(resp);
+          }
+        );
       } catch (e) {
         resolve(null);
       }
@@ -285,7 +353,12 @@
    * 失敗したら null を返す。
    */
   function applyEnrichment(entries, note) {
-    return sendToWorker({ type: "LC_APPLY_ENRICHMENT", entries, note });
+    return sendToWorker({
+      type: "LC_APPLY_ENRICHMENT",
+      entries,
+      note,
+      jobId: state.jobId || null,
+    });
   }
 
   /*
@@ -294,7 +367,11 @@
    * 失敗したら null を返す。
    */
   function applyReceiptDates(pairs) {
-    return sendToWorker({ type: "LC_APPLY_RECEIPT_DATES", pairs });
+    return sendToWorker({
+      type: "LC_APPLY_RECEIPT_DATES",
+      pairs,
+      jobId: state.jobId || null,
+    });
   }
 
   // 取り込み結果を完了サマリに添える文言
@@ -345,10 +422,13 @@
     }
   }
 
-  // popup からの開始メッセージを受ける共通登録
+  // ワーカーからの開始メッセージを受ける共通登録。
+  // ワーカー発行のジョブ ID を伴わない開始は受け付けない。
   function listenForStart(source, label, run) {
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg && msg.type === "LC_START" && msg.source === source) {
+        if (!msg.jobId || typeof msg.jobId !== "string") return;
+        state.jobId = msg.jobId;
         runCollection(source, label, run);
       }
     });
@@ -380,5 +460,8 @@
     importSummary,
     runCollection,
     listenForStart,
+    jobState,
+    checkJob,
+    rebuildRows,
   };
 })();

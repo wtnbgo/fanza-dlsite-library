@@ -21,7 +21,6 @@
   const K = window.__lcKomiflo;
   if (!C || !K) return;
   const SOURCE = "komiflo";
-  const JOB_KEY = "lc_komiflo_job";
   const LIST_PATH = "/item/list/mycontents";
   const ITEM_RE = /^\/item\/(\d+)\/?$/;
   const ACTION_LABELS = new Set([
@@ -39,19 +38,28 @@
     );
   }
 
-  function loadJob() {
+  /*
+   * ジョブ状態は拡張機能側ストレージ (chrome.storage.session) に置く。
+   * ページ自身の sessionStorage には置かない (サイト側スクリプトから
+   * ジョブを偽造されないようにするため)。再開にはサービスワーカー
+   * 発行のジョブ ID の照合を通す。
+   */
+  async function loadJob() {
+    const js = C.jobState();
+    if (!js) return null;
     try {
-      const raw = sessionStorage.getItem(JOB_KEY);
-      return raw ? JSON.parse(raw) : null;
+      return await js.load(SOURCE);
     } catch (e) {
       return null;
     }
   }
 
-  function saveJob(job) {
+  async function saveJob(job) {
+    const js = C.jobState();
+    if (!js) return;
     try {
-      if (job) sessionStorage.setItem(JOB_KEY, JSON.stringify(job));
-      else sessionStorage.removeItem(JOB_KEY);
+      if (job) await js.save(SOURCE, job);
+      else await js.clear(SOURCE);
     } catch (e) {
       /* 保存できない環境では継続不可 */
     }
@@ -170,9 +178,23 @@
     return seen.size;
   }
 
+  let advancingCatalog = false;
+
   async function advanceCatalog() {
-    const job = loadJob();
-    if (!job) return;
+    if (advancingCatalog) return;
+    advancingCatalog = true;
+    const job = await loadJob();
+    if (!job) {
+      advancingCatalog = false;
+      return;
+    }
+    // 再開は、ワーカーの登録簿でジョブが有効な場合だけ
+    if (!(await C.checkJob(SOURCE, job.jobId))) {
+      await saveJob(null);
+      advancingCatalog = false;
+      return;
+    }
+    C.state.jobId = job.jobId;
     C.createOverlay("統合蔵書コレクター: Komiflo");
     try {
       C.checkStopConditions(document, location.href);
@@ -203,12 +225,13 @@
         "件 (累計 " + Object.keys(rows).length + "件)"
       );
       job.page = currentPage + 1;
-      saveJob(job);
+      await saveJob(job);
       if (job.page > 100) return finishCatalog(job); // 安全上限
       await C.pace(600);
       location.href = listUrl(job.page);
     } catch (e) {
-      saveJob(null);
+      await saveJob(null);
+      advancingCatalog = false;
       let summary;
       if (e instanceof C.CancelError) {
         summary = "キャンセルされました。CSV はダウンロードしていません。";
@@ -223,8 +246,10 @@
   }
 
   async function finishCatalog(job) {
-    const list = Object.values(job.rows || {});
-    saveJob(null);
+    // 保存済みオブジェクトをそのまま転送せず、正規の列だけに作り直す
+    const list = C.rebuildRows(Object.values(job.rows || {}), SOURCE);
+    await saveJob(null);
+    advancingCatalog = false;
     if (list.length === 0) {
       const summary = "作品が1件も取れませんでした。購入一覧が表示されているか確認してください。";
       C.finishOverlay(summary, true);
@@ -366,22 +391,28 @@
 
   if (location.pathname.startsWith(LIST_PATH)) {
     chrome.runtime.onMessage.addListener((msg) => {
-      if (msg && msg.type === "LC_START" && msg.source === SOURCE) {
-        if (loadJob()) return; // 実行中
+      if (!msg || msg.type !== "LC_START" || msg.source !== SOURCE) return;
+      // ワーカー発行のジョブ ID を伴わない開始は受け付けない
+      if (!msg.jobId || typeof msg.jobId !== "string") return;
+      (async () => {
+        const existing = await loadJob();
+        if (existing && existing.jobId === msg.jobId) return; // 実行中 (再送)
+        C.state.jobId = msg.jobId;
         const params = new URL(location.href).searchParams;
         const startPage = parseInt(params.get("page") || "0", 10) || 0;
-        saveJob({ page: startPage, rows: {} });
+        await saveJob({ jobId: msg.jobId, page: startPage, rows: {} });
         advanceCatalog();
-      }
+      })();
     });
     // ページ遷移で再読み込みされた場合、ジョブがあれば継続する
-    if (loadJob()) {
+    (async () => {
+      if (!(await loadJob())) return;
       if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", () => advanceCatalog());
       } else {
         advanceCatalog();
       }
-    }
+    })();
   } else if (ITEM_RE.test(location.pathname)) {
     C.listenForStart("komiflo_item", "Komiflo 作品詳細", collectItem);
   }

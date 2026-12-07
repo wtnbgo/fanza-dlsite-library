@@ -5,30 +5,35 @@
  * ライブラリは全件1画面。カテゴリは「すべて」ビューのバッジから推測せず、
  * ?category=book|music|video|game のフィルタビューを直接列挙して確定させる。
  * Play は JS 描画のため、カテゴリごとに実際にページ遷移して描画を待ち、
- * 進捗は sessionStorage に保持して遷移をまたいで継続する。
+ * 進捗は拡張機能側ストレージ (chrome.storage.session) に保持して遷移を
+ * またいで継続する。ページ自身のストレージには置かない (サイト側
+ * スクリプトからジョブを偽造されないようにするため)。再開には
+ * サービスワーカー発行のジョブ ID の照合を通す。
  * 購入日はリスト表示の購入日見出し (グループ化) から取る。
  */
 (function () {
   const C = window.__lcCore;
   if (!C) return;
   const SOURCE = "dlsite";
-  const JOB_KEY = "lc_dlsite_job";
   const CATEGORIES = ["book", "music", "video", "game"];
   const WORK_RE = /\/work\/((?:RJ|VJ)[A-Za-z0-9]+)/i;
 
-  function loadJob() {
+  async function loadJob() {
+    const js = C.jobState();
+    if (!js) return null;
     try {
-      const raw = sessionStorage.getItem(JOB_KEY);
-      return raw ? JSON.parse(raw) : null;
+      return await js.load(SOURCE);
     } catch (e) {
       return null;
     }
   }
 
-  function saveJob(job) {
+  async function saveJob(job) {
+    const js = C.jobState();
+    if (!js) return;
     try {
-      if (job) sessionStorage.setItem(JOB_KEY, JSON.stringify(job));
-      else sessionStorage.removeItem(JOB_KEY);
+      if (job) await js.save(SOURCE, job);
+      else await js.clear(SOURCE);
     } catch (e) {
       /* 保存できない環境では継続不可 */
     }
@@ -133,9 +138,24 @@
     }
   }
 
+  let advancing = false;
+
   async function advance() {
-    const job = loadJob();
-    if (!job) return;
+    if (advancing) return;
+    advancing = true;
+    const job = await loadJob();
+    if (!job) {
+      advancing = false;
+      return;
+    }
+    // 再開は、ワーカーの登録簿でジョブが有効な場合だけ (ページ側から
+    // 仕込まれた状態では決して再開しない)
+    if (!(await C.checkJob(SOURCE, job.jobId))) {
+      await saveJob(null);
+      advancing = false;
+      return;
+    }
+    C.state.jobId = job.jobId;
     C.createOverlay("統合蔵書コレクター: DLsite Play");
     try {
       C.checkStopConditions(document, location.href);
@@ -156,7 +176,7 @@
       job.counts = job.counts || {};
       job.counts[cat] = Object.keys(rows).length - before;
       job.index += 1;
-      saveJob(job);
+      await saveJob(job);
       C.updateOverlay(
         "カテゴリ「" + cat + "」: " + job.counts[cat] + "件 (累計 " + Object.keys(rows).length + "件)"
       );
@@ -167,7 +187,8 @@
         finish(job);
       }
     } catch (e) {
-      saveJob(null);
+      await saveJob(null);
+      advancing = false;
       let summary;
       if (e instanceof C.CancelError) {
         summary = "キャンセルされました。CSV はダウンロードしていません。";
@@ -182,8 +203,10 @@
   }
 
   async function finish(job) {
-    const list = Object.values(job.rows || {});
-    saveJob(null);
+    // 保存済みオブジェクトをそのまま転送せず、正規の列だけに作り直す
+    const list = C.rebuildRows(Object.values(job.rows || {}), SOURCE);
+    await saveJob(null);
+    advancing = false;
     if (list.length === 0) {
       const summary = "作品が1件も取れませんでした。ライブラリが表示されているか確認してください。";
       C.finishOverlay(summary, true);
@@ -205,19 +228,25 @@
   }
 
   chrome.runtime.onMessage.addListener((msg) => {
-    if (msg && msg.type === "LC_START" && msg.source === SOURCE) {
-      if (loadJob()) return; // 実行中
-      saveJob({ index: 0, rows: {}, counts: {} });
+    if (!msg || msg.type !== "LC_START" || msg.source !== SOURCE) return;
+    // ワーカー発行のジョブ ID を伴わない開始は受け付けない
+    if (!msg.jobId || typeof msg.jobId !== "string") return;
+    (async () => {
+      const existing = await loadJob();
+      if (existing && existing.jobId === msg.jobId) return; // 実行中 (再送)
+      C.state.jobId = msg.jobId;
+      await saveJob({ jobId: msg.jobId, index: 0, rows: {}, counts: {} });
       advance();
-    }
+    })();
   });
 
   // カテゴリ遷移で再読み込みされた場合、ジョブがあれば継続する
-  if (loadJob()) {
+  (async () => {
+    if (!(await loadJob())) return;
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", () => advance());
     } else {
       advance();
     }
-  }
+  })();
 })();
