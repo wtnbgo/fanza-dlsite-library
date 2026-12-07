@@ -128,6 +128,36 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
 .active-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
 .active-tags[hidden] { display: none; }
 .active-tags .tag-chip { background: #2563eb; border-color: #2563eb; color: #fff; }
+/* 本棚表示 (本棚風): 表紙を棚板の上に並べる */
+.shelf-view-toggle { display: flex; gap: 6px; align-items: center; margin: 10px 0 4px; }
+.bookshelf { margin-top: 10px; }
+.bs-row { margin-bottom: 20px; }
+.bs-books {
+  display: flex; gap: 8px; align-items: flex-end; padding: 0 10px;
+}
+.bs-book { width: 96px; flex: none; cursor: pointer; }
+.bs-book img.bs-cover {
+  width: 96px; height: 140px; object-fit: cover; display: block;
+  border-radius: 2px 2px 0 0; background: #f3f4f6;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+}
+.bs-book .bs-title {
+  font-size: 10.5px; line-height: 1.35; color: #374151; margin-top: 3px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.bs-board {
+  height: 12px; margin-top: 4px; border-radius: 2px;
+  background: linear-gradient(#c49a63, #966f3d);
+  box-shadow: 0 4px 5px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .35);
+}
+/* 手動レイアウト時の本 */
+.bs-book[draggable="true"] { cursor: grab; }
+.bs-book.selected { outline: 2px solid #2563eb; outline-offset: 2px; border-radius: 3px; }
+.bs-book.dragging { opacity: .45; }
+.bs-book.drop-before { box-shadow: -4px 0 0 #2563eb; }
+.bs-book.drop-after { box-shadow: 4px 0 0 #2563eb; }
+.bs-toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+.bs-sel-label { font-size: 12.5px; color: #374151; font-weight: 700; }
 .dupe-group {
   background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
   padding: 10px 12px; margin-bottom: 12px;

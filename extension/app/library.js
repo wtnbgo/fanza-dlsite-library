@@ -25,6 +25,7 @@ const state = {
   currentWorks: [],
   total: 0,
   shelfId: null,
+  shelfView: "manage", // 本棚詳細の表示: "manage" (管理表示) / "shelf" (本棚表示)
   shelves: [],
 };
 
@@ -102,6 +103,11 @@ function loadPrefs() {
     if (prefs.view) state.view = prefs.view;
     if (prefs.pageSize) state.pageSize = prefs.pageSize;
     if (prefs.home === "shelves" || prefs.home === "list") state.home = prefs.home;
+    // 最後に開いていた本棚とその表示モードを復元する
+    if (typeof prefs.shelfId === "number") state.shelfId = prefs.shelfId;
+    if (prefs.shelfView === "shelf" || prefs.shelfView === "manage") {
+      state.shelfView = prefs.shelfView;
+    }
   } catch (e) {
     /* 壊れた設定は無視する */
   }
@@ -118,6 +124,8 @@ function savePrefs() {
         view: state.view,
         pageSize: state.pageSize,
         home: state.home,
+        shelfId: state.shelfId,
+        shelfView: state.shelfView,
       })
     );
   } catch (e) {
@@ -756,6 +764,7 @@ async function saveCurrentAsSearchShelf(name) {
   const id = await store.createSearchShelf(name, currentConditionsQuery());
   flash("検索本棚「" + name + "」を保存しました");
   state.shelfId = id;
+  bookshelfSel = null;
   switchTab("shelves");
 }
 
@@ -802,6 +811,9 @@ function describeQuery(query) {
 /* ---- 本棚 ---- */
 
 async function renderShelves() {
+  // 開いている本棚と表示モードを保持する (次回起動時の復元用)
+  savePrefs();
+  bookshelfCtx = null;
   const root = $("shelves-root");
   root.innerHTML = "";
   if (state.shelfId != null) {
@@ -842,6 +854,7 @@ async function renderShelves() {
           class: "shelf-item",
           onclick: () => {
             state.shelfId = s.id;
+            bookshelfSel = null;
             renderShelves();
           },
         },
@@ -852,6 +865,217 @@ async function renderShelves() {
     );
   }
   root.appendChild(list);
+}
+
+/* ---- 本棚表示 (本棚風) ---- */
+
+const BOOK_W = 96; // 本1冊の幅 (px)。行分割の基準にする
+const BOOK_GAP = 8; // 本同士の間隔 (px)
+
+// 本棚表示の描画コンテキスト (ウィンドウリサイズ時の再分割に使う)
+let bookshelfCtx = null; // { box, shelf, works, manual, selLabel, btnPrev, btnNext, btnOpen }
+// 手動レイアウトで選択中の作品キー (ボタンでの移動用) とドラッグ中のキー
+let bookshelfSel = null;
+let bookshelfDragKey = null;
+
+// 本棚詳細の表示切り替え (管理表示 / 本棚表示)
+function shelfViewToggle() {
+  const mk = (mode, label) =>
+    el("button", {
+      class: state.shelfView === mode ? "btn" : "btn sub",
+      onclick: () => {
+        if (state.shelfView === mode) return;
+        state.shelfView = mode;
+        bookshelfSel = null;
+        renderShelves();
+      },
+    }, label);
+  return el("p", { class: "shelf-view-toggle" },
+    mk("manage", "管理表示"), " ", mk("shelf", "本棚表示"));
+}
+
+/*
+ * 本棚表示の本体。works を棚板の行に分割して描く。行分割は
+ * コンテナの実幅から決め、リサイズ時は bookshelfCtx を使って
+ * layoutBookshelfRows だけをやり直す。
+ * manual = true のとき (通常本棚かつ layout "manual") だけ
+ * ドラッグとボタンによる並べ替えができる。
+ */
+function renderBookshelfSection(root, shelf, works) {
+  const manual = shelf.kind !== "search" && shelf.layout === "manual";
+  if (shelf.kind === "search") {
+    root.appendChild(el("p", { class: "note" },
+      "検索本棚は常に自動レイアウトです (保存した条件の並び替え順に表示します)。"));
+  } else {
+    const layoutBtn = (mode, label) =>
+      el("button", {
+        class: shelf.layout === mode ? "btn" : "btn sub",
+        onclick: async () => {
+          if (shelf.layout === mode) return;
+          await store.setShelfLayout(shelf.id, mode);
+          bookshelfSel = null;
+          flash(mode === "manual"
+            ? "手動レイアウトに切り替えました (現在の並びがそのまま初期配置です)"
+            : "自動レイアウトに切り替えました");
+          renderShelves();
+        },
+      }, label);
+    root.appendChild(el("p", { class: "shelf-view-toggle" },
+      "レイアウト: ", layoutBtn("auto", "自動"), " ", layoutBtn("manual", "手動")));
+    root.appendChild(el("p", { class: "note" }, manual
+      ? "本をドラッグするか、本をクリックして選択し「前へ / 後ろへ」ボタンで並べ替えできます。本のダブルクリックで作品詳細を開きます。"
+      : "自動レイアウトでは表示のみです。並べ替えするには手動レイアウトに切り替えてください。"));
+  }
+
+  const ctx = { shelf, works, manual, box: el("div", { class: "bookshelf" }) };
+  if (manual) {
+    ctx.selLabel = el("span", { class: "bs-sel-label" }, "選択中の本: なし");
+    ctx.btnPrev = el("button", { class: "btn sub", onclick: () => moveSelectedBook(-1) }, "← 前へ");
+    ctx.btnNext = el("button", { class: "btn sub", onclick: () => moveSelectedBook(1) }, "後ろへ →");
+    ctx.btnOpen = el("button", {
+      class: "btn sub",
+      onclick: () => { if (bookshelfSel) openDetail(bookshelfSel); },
+    }, "詳細を開く");
+    root.appendChild(el("p", { class: "bs-toolbar" },
+      ctx.selLabel, " ", ctx.btnPrev, " ", ctx.btnNext, " ", ctx.btnOpen));
+  }
+  bookshelfCtx = ctx;
+  root.appendChild(ctx.box);
+  layoutBookshelfRows();
+  refreshBookshelfToolbar();
+}
+
+function refreshBookshelfToolbar() {
+  const ctx = bookshelfCtx;
+  if (!ctx || !ctx.manual) return;
+  const idx = ctx.works.findIndex((w) => w.key === bookshelfSel);
+  const sel = idx >= 0 ? ctx.works[idx] : null;
+  ctx.selLabel.textContent = "選択中の本: " + (sel ? (sel.title || "(タイトルなし)") : "なし");
+  ctx.btnPrev.disabled = !sel || idx <= 0;
+  ctx.btnNext.disabled = !sel || idx >= ctx.works.length - 1;
+  ctx.btnOpen.disabled = !sel;
+}
+
+// 選択中の本を delta (-1 / +1) だけ動かして保存する
+async function moveSelectedBook(delta) {
+  const ctx = bookshelfCtx;
+  if (!ctx || !ctx.manual || !bookshelfSel) return;
+  const keys = ctx.works.map((w) => w.key);
+  const idx = keys.indexOf(bookshelfSel);
+  const next = idx + delta;
+  if (idx < 0 || next < 0 || next >= keys.length) return;
+  keys.splice(idx, 1);
+  keys.splice(next, 0, bookshelfSel);
+  await persistBookshelfOrder(keys);
+}
+
+// 並び順を保存し、保存後の所属で本棚表示を描き直す
+async function persistBookshelfOrder(keys) {
+  const ctx = bookshelfCtx;
+  if (!ctx) return;
+  await store.reorderShelfWorks(ctx.shelf.id, keys);
+  ctx.works = await store.shelfWorks(ctx.shelf.id);
+  layoutBookshelfRows();
+  refreshBookshelfToolbar();
+}
+
+// コンテナ幅に合わせて行に分割し直す (リサイズ時にも呼ばれる)
+function layoutBookshelfRows() {
+  const ctx = bookshelfCtx;
+  if (!ctx || !ctx.box.isConnected) return;
+  const rawWidth = ctx.box.clientWidth;
+  if (rawWidth > 0 && rawWidth < BOOK_W + 20) return; // 隠れている等、幅が取れないときは現状維持
+  const width = (rawWidth || 980) - 20; // .bs-books の左右 padding 分を差し引く
+  const perRow = Math.max(1, Math.floor((width + BOOK_GAP) / (BOOK_W + BOOK_GAP)));
+  ctx.box.innerHTML = "";
+  if (!ctx.works.length) {
+    ctx.box.appendChild(el("p", { class: "note" }, "この本棚には作品がありません。"));
+    return;
+  }
+  for (let i = 0; i < ctx.works.length; i += perRow) {
+    const row = el("div", { class: "bs-row" });
+    const line = el("div", { class: "bs-books" });
+    for (const w of ctx.works.slice(i, i + perRow)) {
+      line.appendChild(bookshelfBook(w, ctx.manual));
+    }
+    row.appendChild(line);
+    row.appendChild(el("div", { class: "bs-board" }));
+    ctx.box.appendChild(row);
+  }
+}
+
+// 本棚に立つ本1冊。手動レイアウト時はドラッグとクリック選択、
+// それ以外はクリックで作品詳細を開く
+function bookshelfBook(work, manual) {
+  const book = el("div", {
+    class: "bs-book" + (manual && work.key === bookshelfSel ? " selected" : ""),
+    title: work.title || "",
+    dataset: { key: work.key },
+  },
+    coverImg(work, "bs-cover"),
+    el("div", { class: "bs-title" }, work.title || "(タイトルなし)"));
+  if (manual) {
+    book.draggable = true;
+    book.addEventListener("click", () => {
+      bookshelfSel = work.key;
+      layoutBookshelfRows();
+      refreshBookshelfToolbar();
+    });
+    book.addEventListener("dblclick", () => openDetail(work.key));
+    book.addEventListener("dragstart", (ev) => {
+      bookshelfDragKey = work.key;
+      book.classList.add("dragging");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        try { ev.dataTransfer.setData("text/plain", work.key); } catch (e) { /* noop */ }
+      }
+    });
+    book.addEventListener("dragend", () => {
+      bookshelfDragKey = null;
+      clearBookshelfDropMarks();
+    });
+    book.addEventListener("dragover", (ev) => {
+      if (!bookshelfDragKey || bookshelfDragKey === work.key) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      const rect = book.getBoundingClientRect();
+      const after = ev.clientX - rect.left >= rect.width / 2;
+      book.classList.toggle("drop-after", after);
+      book.classList.toggle("drop-before", !after);
+    });
+    book.addEventListener("dragleave", () => {
+      book.classList.remove("drop-before", "drop-after");
+    });
+    book.addEventListener("drop", async (ev) => {
+      ev.preventDefault();
+      const dragged = bookshelfDragKey;
+      const rect = book.getBoundingClientRect();
+      const after = ev.clientX - rect.left >= rect.width / 2;
+      clearBookshelfDropMarks();
+      bookshelfDragKey = null;
+      if (!dragged || dragged === work.key || !bookshelfCtx) return;
+      const keys = bookshelfCtx.works.map((w) => w.key);
+      const from = keys.indexOf(dragged);
+      if (from < 0) return;
+      keys.splice(from, 1);
+      let to = keys.indexOf(work.key);
+      if (to < 0) return;
+      if (after) to += 1;
+      keys.splice(to, 0, dragged);
+      bookshelfSel = dragged;
+      await persistBookshelfOrder(keys);
+    });
+  } else {
+    book.addEventListener("click", () => openDetail(work.key));
+  }
+  return book;
+}
+
+function clearBookshelfDropMarks() {
+  if (!bookshelfCtx) return;
+  for (const node of bookshelfCtx.box.querySelectorAll(".bs-book")) {
+    node.classList.remove("dragging", "drop-before", "drop-after");
+  }
 }
 
 async function renderShelfDetail(root, shelfId) {
@@ -880,27 +1104,32 @@ async function renderShelfDetail(root, shelfId) {
   );
   root.appendChild(el("h2", null, shelf.name + " (" + works.length + " 件)"));
   if (shelf.description) root.appendChild(el("p", { class: "note" }, shelf.description));
+  root.appendChild(shelfViewToggle());
 
-  const grid = el("div", { class: "works grid" });
-  if (!works.length) {
-    grid.appendChild(el("p", { class: "note" }, "この本棚には作品がありません。"));
+  if (state.shelfView === "shelf") {
+    renderBookshelfSection(root, shelf, works);
+  } else {
+    const grid = el("div", { class: "works grid" });
+    if (!works.length) {
+      grid.appendChild(el("p", { class: "note" }, "この本棚には作品がありません。"));
+    }
+    for (const w of works) {
+      const card = workCard(w);
+      card.appendChild(
+        el("p", null, el("button", {
+          class: "btn sub",
+          onclick: async (ev) => {
+            ev.stopPropagation();
+            await store.removeWorkFromShelf(shelfId, w.key);
+            flash("本棚から除去しました");
+            renderShelves();
+          },
+        }, "本棚から除去"))
+      );
+      grid.appendChild(card);
+    }
+    root.appendChild(grid);
   }
-  for (const w of works) {
-    const card = workCard(w);
-    card.appendChild(
-      el("p", null, el("button", {
-        class: "btn sub",
-        onclick: async (ev) => {
-          ev.stopPropagation();
-          await store.removeWorkFromShelf(shelfId, w.key);
-          flash("本棚から除去しました");
-          renderShelves();
-        },
-      }, "本棚から除去"))
-    );
-    grid.appendChild(card);
-  }
-  root.appendChild(grid);
 
   // 名前・説明の変更
   const nameInput = el("input", { type: "text", value: shelf.name });
@@ -958,6 +1187,14 @@ async function renderSearchShelfDetail(root, shelf) {
       " (" + works.length + " 件)")
   );
   if (shelf.description) root.appendChild(el("p", { class: "note" }, shelf.description));
+  root.appendChild(shelfViewToggle());
+
+  if (state.shelfView === "shelf") {
+    // 本棚表示: 所属は条件からライブに決まり、並びは条件の並び替え順。
+    // レイアウトは常に自動 (並べ替え UI は出さない)
+    renderBookshelfSection(root, shelf, works);
+    return;
+  }
   root.appendChild(
     el("p", { class: "note" },
       "この本棚は作品ではなく検索条件を保存したものです。表示される作品は" +
@@ -1573,6 +1810,7 @@ function initListActions() {
     state.selected.clear();
     flash("本棚「" + name + "」を作成しました");
     state.shelfId = id;
+    bookshelfSel = null;
     switchTab("shelves");
   });
   $("shelf-add-sel").addEventListener("click", async () => {
@@ -1597,6 +1835,7 @@ function initListActions() {
     const id = await store.createShelf(name, "", works.map((w) => w.key));
     flash("絞り込み全件 (" + total + " 件) から本棚「" + name + "」を作成しました");
     state.shelfId = id;
+    bookshelfSel = null;
     switchTab("shelves");
   });
   $("shelf-as-search").addEventListener("click", async () => {
@@ -1621,6 +1860,16 @@ function init() {
   initListActions();
   initDataActions();
   initTagActions();
+  // 本棚表示中は、ウィンドウ幅に合わせて棚板の行を組み直す
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (state.tab === "shelves" && state.shelfView === "shelf") {
+        layoutBookshelfRows();
+      }
+    }, 150);
+  });
   switchTab(state.home === "shelves" ? "shelves" : "list");
 }
 

@@ -918,7 +918,7 @@
       });
     }
 
-    // 本棚風表示の並び方 (段階2で編集 UI を付ける。今は保持だけ)
+    // 本棚風表示の並び方 ("auto" = 表示のみ / "manual" = 並べ替え可)
     async function setShelfLayout(shelfId, layout) {
       const shelf = await backend.get("shelves", shelfId);
       if (!shelf) return;
@@ -952,6 +952,56 @@
 
     async function removeWorkFromShelf(shelfId, workKey) {
       await backend.delete("shelf_works", [shelfId, workKey]);
+    }
+
+    /*
+     * 本棚の並び順を丸ごと差し替える (本棚風表示の手動レイアウト用)。
+     * orderedWorkKeys の順に position を 1..N の連番で振り直す。
+     * - 通常本棚以外 (検索本棚・存在しない本棚) には何もせず null を返す
+     * - orderedWorkKeys にある所属外のキー (他棚・未知のキー) は無視する
+     * - 現在の所属なのに orderedWorkKeys に無いキーは、現在の並びの
+     *   まま末尾に残す (欠けた指定で所属が消えることはない)
+     * 戻り値: 実際に書き込んだ並び (work_key の配列)
+     */
+    async function reorderShelfWorks(shelfId, orderedWorkKeys) {
+      const shelf = await getShelf(shelfId);
+      if (!shelf || shelf.kind === "search") return null;
+      const rows = (await backend.getAll("shelf_works")).filter(
+        (r) => r.shelf_id === shelfId
+      );
+      if (!rows.length) return [];
+      // 現在の並び (position 昇順 → 取り込み順) を基準にする
+      const works = await allWorks();
+      const seqByKey = new Map(works.map((w) => [w.key, w.seq || 0]));
+      const current = rows.slice().sort((a, b) => {
+        const pa = a.position || 0;
+        const pb = b.position || 0;
+        if (pa !== pb) return pa - pb;
+        const sa = seqByKey.get(a.work_key) || 0;
+        const sb = seqByKey.get(b.work_key) || 0;
+        if (sa !== sb) return sa - sb;
+        return a.work_key < b.work_key ? -1 : a.work_key > b.work_key ? 1 : 0;
+      });
+      const memberKeys = new Set(current.map((r) => r.work_key));
+      const ordered = [];
+      const seen = new Set();
+      for (const key of orderedWorkKeys || []) {
+        if (!memberKeys.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        ordered.push(key);
+      }
+      for (const r of current) {
+        if (!seen.has(r.work_key)) ordered.push(r.work_key);
+      }
+      const rowByKey = new Map(current.map((r) => [r.work_key, r]));
+      for (let i = 0; i < ordered.length; i++) {
+        const row = rowByKey.get(ordered[i]);
+        const want = i + 1;
+        if (row.position !== want) {
+          await backend.put("shelf_works", { ...row, position: want });
+        }
+      }
+      return ordered;
     }
 
     async function updateShelf(shelfId, name, description) {
@@ -1655,6 +1705,7 @@
       createSearchShelf,
       setShelfQuery,
       setShelfLayout,
+      reorderShelfWorks,
       repairShelfWorkPositions,
       addWorksToShelf,
       removeWorkFromShelf,

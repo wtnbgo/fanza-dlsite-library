@@ -1917,3 +1917,84 @@ test("export/import 往復: 検索本棚は条件だけが移り、旧形式 exp
   assert.equal(shelvesC[0].query, null);
   assert.deepEqual((await c.shelfWorks(shelvesC[0].id)).map((w) => w.key), [dlKey]);
 });
+
+test("reorderShelfWorks: 並び替えで position が連番になり、shelfWorks に反映される", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "作品A", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "作品B", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000003", title: "作品C", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000004", title: "作品D", creator: "サークル", category: "game", purchase_date: "" },
+  ]);
+  const keyA = model.workKey("dlsite", "RJ000001");
+  const keyB = model.workKey("dlsite", "RJ000002");
+  const keyC = model.workKey("dlsite", "RJ000003");
+  const keyD = model.workKey("dlsite", "RJ000004");
+  const shelfId = await store.createShelf("並べ替え棚", "", [keyA, keyB, keyC, keyD]);
+
+  // 逆順に並べ替える
+  const ordered = await store.reorderShelfWorks(shelfId, [keyD, keyC, keyB, keyA]);
+  assert.deepEqual(ordered, [keyD, keyC, keyB, keyA]);
+  // position は 1..N の連番
+  const rows = (await backend.getAll("shelf_works")).filter((r) => r.shelf_id === shelfId);
+  rows.sort((a, b) => a.position - b.position);
+  assert.deepEqual(rows.map((r) => [r.work_key, r.position]), [
+    [keyD, 1],
+    [keyC, 2],
+    [keyB, 3],
+    [keyA, 4],
+  ]);
+  // shelfWorks は新しい並びで返る
+  assert.deepEqual((await store.shelfWorks(shelfId)).map((w) => w.key),
+    [keyD, keyC, keyB, keyA]);
+
+  // 一部だけ指定すると、未指定の所属は現在の並びのまま末尾に残る
+  const partial = await store.reorderShelfWorks(shelfId, [keyA]);
+  assert.deepEqual(partial, [keyA, keyD, keyC, keyB]);
+  assert.deepEqual((await store.shelfWorks(shelfId)).map((w) => w.key),
+    [keyA, keyD, keyC, keyB]);
+  const rows2 = (await backend.getAll("shelf_works")).filter((r) => r.shelf_id === shelfId);
+  assert.deepEqual(rows2.map((r) => r.position).sort((a, b) => a - b), [1, 2, 3, 4]);
+});
+
+test("reorderShelfWorks: 未知のキー・他棚のキーは無視し、検索本棚・不在の棚には何もしない", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "作品A", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "作品B", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000003", title: "作品C", creator: "サークル", category: "game", purchase_date: "" },
+  ]);
+  const keyA = model.workKey("dlsite", "RJ000001");
+  const keyB = model.workKey("dlsite", "RJ000002");
+  const keyC = model.workKey("dlsite", "RJ000003");
+  const shelfId = await store.createShelf("対象棚", "", [keyA, keyB]);
+  const otherId = await store.createShelf("他棚", "", [keyC]);
+
+  // 未知のキーと他棚のキーを混ぜても、所属は増えず並びだけが変わる
+  const ghost = model.workKey("dlsite", "RJ999999");
+  const ordered = await store.reorderShelfWorks(shelfId, [ghost, keyC, keyB, keyA]);
+  assert.deepEqual(ordered, [keyB, keyA]);
+  assert.deepEqual((await store.shelfWorks(shelfId)).map((w) => w.key), [keyB, keyA]);
+  // 他棚の所属・並びは変わらない
+  assert.deepEqual((await store.shelfWorks(otherId)).map((w) => w.key), [keyC]);
+
+  // 重複指定は1回だけ数える
+  const deduped = await store.reorderShelfWorks(shelfId, [keyA, keyA, keyB]);
+  assert.deepEqual(deduped, [keyA, keyB]);
+
+  // 検索本棚には所属行が無く、並べ替えも効かない
+  const searchId = await store.createSearchShelf("検索棚", {
+    filters: { source: "dlsite" },
+    sort: "title",
+    direction: "asc",
+  });
+  assert.equal(await store.reorderShelfWorks(searchId, [keyA, keyB]), null);
+  assert.deepEqual(
+    (await backend.getAll("shelf_works")).filter((r) => r.shelf_id === searchId),
+    []
+  );
+  // 存在しない本棚にも何もしない
+  assert.equal(await store.reorderShelfWorks(999999, [keyA]), null);
+});
