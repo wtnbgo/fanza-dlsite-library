@@ -8,7 +8,8 @@
  *   作品タイトルと、ストアのタイトルを完全一致で突き合わせて復元する
  * - 詳細ページは SPA + bot 保護のため、バックグラウンド fetch では
  *   読めない。詳細収集は描画済みページ上のコンテンツスクリプトが担う
- * ここには DOM に依存しない純粋関数 (署名付き URL の処理、日付正規化、
+ * ここには DOM に依存しない純粋関数 (署名付き URL の処理、一覧の
+ * ビューアリンクからの ID 抽出・タイトル選択・終端判定、日付正規化、
  * 明細タイトル→日付の突き合わせ) だけを置く。
  * ブラウザでは self.__lcKomiflo、Node では module.exports として公開する。
  */
@@ -40,6 +41,67 @@
     parsed.search = "";
     parsed.hash = "";
     return parsed.toString();
+  }
+
+  /*
+   * 購入一覧の各作品は「今すぐ読む」ビューアリンク
+   * (https://komiflo.com/comics/{数値ID}/1) で識別する。一覧ページには
+   * /item/{id} へのリンクが一切無く、タイトルもリンクではないため、
+   * 作品 ID の唯一の手がかりがこのリンクになる。
+   * ビューアリンクの href から作品 ID を取り出す (該当しなければ null)。
+   */
+  const VIEWER_HREF_RE = /^https:\/\/komiflo\.com\/comics\/(\d+)(?:[/?#]|$)/;
+
+  function viewerWorkId(href) {
+    if (!href) return null;
+    const m = String(href).match(VIEWER_HREF_RE);
+    return m ? m[1] : null;
+  }
+
+  // 検証済みの数値 ID から作品ページ URL を組み立てる (数値でなければ null)
+  function detailUrlFor(workId) {
+    const id = String(workId == null ? "" : workId);
+    return /^\d+$/.test(id) ? "https://store.komiflo.com/item/" + id : null;
+  }
+
+  /*
+   * 一覧のアイテム領域から集めたテキスト断片のうち、最もタイトルらしい
+   * ものを選ぶ。除外リスト (操作ラベルや著者名など) と空文字列を除き、
+   * 残りの中で最も長いものを採用する (同点は先勝ち)。無ければ ""。
+   */
+  function pickTitle(chunks, excluded) {
+    const ex = new Set();
+    for (const e of excluded || []) {
+      const t = String(e == null ? "" : e).replace(/\s+/g, " ").trim();
+      if (t) ex.add(t);
+    }
+    const seen = new Set();
+    let best = "";
+    for (const c of chunks || []) {
+      const t = String(c == null ? "" : c).replace(/\s+/g, " ").trim();
+      if (!t || ex.has(t) || seen.has(t)) continue;
+      seen.add(t);
+      if (t.length > best.length) best = t;
+    }
+    return best;
+  }
+
+  /*
+   * 1ページで見えた ID のうち、既存の rows に無い (新規の) ID を返す。
+   * 目録収集の終端判定は「新規 ID が 0 件のページに到達したこと」で行う。
+   * 範囲外の ?page= が先頭ページへリダイレクトされる場合も、既知 ID
+   * しか出てこないため新規 0 件となり、無限ループにならない。
+   */
+  function newIdsAmong(existingIds, pageIds) {
+    const existing = new Set(existingIds || []);
+    const seen = new Set();
+    const out = [];
+    for (const id of pageIds || []) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (!existing.has(id)) out.push(id);
+    }
+    return out;
   }
 
   // 「2023/07/21」「2023年7月21日」「2023-07-21」→「2023-07-21」
@@ -109,6 +171,10 @@
   return {
     SOURCE,
     stripSignedUrl,
+    viewerWorkId,
+    detailUrlFor,
+    pickTitle,
+    newIdsAmong,
     normaliseReceiptDate,
     buildReceiptDateMap,
     matchReceiptDates,

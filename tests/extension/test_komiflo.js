@@ -2,9 +2,10 @@
 /*
  * Komiflo 対応のテスト (Node)。
  *
- * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、購入明細の
- *   タイトル→日付の突き合わせ: 完全一致・重複時は最も古い日付・
- *   一致しない明細/作品の扱い)
+ * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、一覧の
+ *   ビューアリンクからの ID 抽出・タイトル選択・新規 ID による終端判定、
+ *   購入明細のタイトル→日付の突き合わせ: 完全一致・重複時は最も古い
+ *   日付・一致しない明細/作品の扱い)
  * - 実データ (data/komiflo_mycontents.csv、git 管理外) の取り込み:
  *   24件が入り、購入明細の日付マップを適用すると 7件に購入日が付く
  * - Komiflo 作品がバックグラウンド詳細収集キューから除外されること
@@ -53,6 +54,68 @@ test("stripSignedUrl: 署名クエリを落とし、無署名 URL はそのま�
   assert.equal(K.stripSignedUrl("http://t.komiflo.com/x.jpg?sig=1"), null);
   assert.equal(K.stripSignedUrl(""), null);
   assert.equal(K.stripSignedUrl(null), null);
+});
+
+test("viewerWorkId: ビューアリンクから作品 ID を取り出す", () => {
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/1995/1"), "1995");
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/871/1"), "871");
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/42"), "42");
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/42/1?from=list"), "42");
+  // 作品ページや共有リンクはビューアリンクではない
+  assert.equal(K.viewerWorkId("https://store.komiflo.com/item/1995"), null);
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/abc/1"), null);
+  assert.equal(K.viewerWorkId("https://komiflo.com/comics/"), null);
+  assert.equal(K.viewerWorkId("https://example.com/comics/1995/1"), null);
+  assert.equal(K.viewerWorkId(""), null);
+  assert.equal(K.viewerWorkId(null), null);
+});
+
+test("detailUrlFor: 数値 ID からのみ作品ページ URL を組み立てる", () => {
+  assert.equal(
+    K.detailUrlFor("1995"),
+    "https://store.komiflo.com/item/1995"
+  );
+  assert.equal(K.detailUrlFor(871), "https://store.komiflo.com/item/871");
+  assert.equal(K.detailUrlFor("19a5"), null);
+  assert.equal(K.detailUrlFor(""), null);
+  assert.equal(K.detailUrlFor(null), null);
+});
+
+test("pickTitle: 操作ラベルと著者名を除き、最も長い断片を選ぶ", () => {
+  const labels = ["今すぐ読む", "ダウンロード", "レビューする", "シェア"];
+  const chunks = [
+    "今すぐ読む",
+    "ダウンロード",
+    "短い題",
+    "著者 名",
+    "レビューする",
+    "本当のタイトルはこちらです",
+    "1 / 5",
+    "",
+    "本当のタイトルはこちらです", // 重複は無視
+  ];
+  assert.equal(
+    K.pickTitle(chunks, [...labels, "著者 名"]),
+    "本当のタイトルはこちらです"
+  );
+  // 候補が操作ラベルしか無ければ空
+  assert.equal(K.pickTitle(["今すぐ読む", "シェア"], labels), "");
+  assert.equal(K.pickTitle([], labels), "");
+  assert.equal(K.pickTitle(null, null), "");
+});
+
+test("newIdsAmong: 終端判定 (新規 ID が無ければ終端)", () => {
+  // 1ページ目: 全て新規
+  assert.deepEqual(K.newIdsAmong([], ["101", "102"]), ["101", "102"]);
+  // 2ページ目: 一部新規
+  assert.deepEqual(K.newIdsAmong(["101", "102"], ["102", "103"]), ["103"]);
+  // 範囲外ページが先頭へ戻された場合: 既知 ID しか出ず新規 0 件 → 終端
+  assert.deepEqual(K.newIdsAmong(["101", "102"], ["101", "102"]), []);
+  // 空ページ: 新規 0 件 → 終端
+  assert.deepEqual(K.newIdsAmong(["101"], []), []);
+  // 同一ページ内の重複 ID は1回だけ数える
+  assert.deepEqual(K.newIdsAmong([], ["101", "101", "102"]), ["101", "102"]);
+  assert.deepEqual(K.newIdsAmong(null, null), []);
 });
 
 test("buildReceiptDateMap: 同タイトルは最も古い日付、無効な行は無視", () => {

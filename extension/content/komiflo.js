@@ -4,9 +4,15 @@
  *
  * 2つの役割を持つ:
  * 1. 購入一覧 (/item/list/mycontents) の目録収集。
- *    リスト表示 (?th=thlist) は20件/ページでタイトル・著者がテキストで
- *    出る。?page=0,1,... (0始まり) を実際に遷移して描画済み DOM から
- *    読み、空ページに到達したら終端とする (サイト側に総件数表示は無い)。
+ *    リスト表示 (?th=thlist) を ?page=0,1,... (0始まり) と実際に遷移して
+ *    描画済み DOM から読む。1ページの件数は可変 (実測18件)。
+ *    一覧には /item/{id} へのリンクが無く、タイトルもリンクではない。
+ *    各作品は「今すぐ読む」ビューアリンク
+ *    (https://komiflo.com/comics/{id}/1) で識別し、その近傍のテキストから
+ *    タイトル (プレーンテキスト) と著者リンクを読む。
+ *    終端は「新規の作品 ID が1つも増えないページに到達したこと」で判定
+ *    する (サイト側に総件数表示は無く、範囲外の ?page= が先頭ページへ
+ *    戻される場合でも既知 ID しか出ないため無限ループにならない)。
  *    購入日はストアのどこにも表示されないため空欄で取り込む
  *    (購入日は購入明細コレクターが別途埋める)。
  * 2. 作品ページ (/item/{数値ID}) の詳細収集。
@@ -67,115 +73,196 @@
 
   /* ================= 目録収集 ================= */
 
-  // 詳細ページへのリンク (/item/{数字} そのもの) を持つアンカーを集める
-  function itemAnchors() {
+  const VIEWER_SELECTOR = 'a[href^="https://komiflo.com/comics/"]';
+
+  // 「今すぐ読む」ビューアリンク (作品 ID を含む) を文書順に集める。
+  // 一覧ページには /item/{id} へのリンクが無いため、これが作品の印になる。
+  function viewerAnchors() {
     const out = [];
-    for (const a of document.querySelectorAll("a[href]")) {
-      const href = a.getAttribute("href") || "";
-      let path;
-      try {
-        path = new URL(href, location.href).pathname;
-      } catch (e) {
-        continue;
-      }
-      if (ITEM_RE.test(path)) out.push(a);
+    for (const a of document.querySelectorAll(VIEWER_SELECTOR)) {
+      if (K.viewerWorkId(a.getAttribute("href"))) out.push(a);
     }
     return out;
   }
 
-  // SPA 描画が終わるまで待つ (作品リンクが出るか、空表示が出るまで)
+  // root の内側にある有効なビューアリンクの数を数える
+  function viewerCountIn(root) {
+    let n = 0;
+    for (const a of root.querySelectorAll(VIEWER_SELECTOR)) {
+      if (K.viewerWorkId(a.getAttribute("href"))) n += 1;
+    }
+    return n;
+  }
+
+  // SPA 描画が終わるまで待つ (ビューアリンクが出るか、空表示が出るまで)。
+  // 一覧には件数表示が無いため、「○件」の文言では判定しない。
   async function waitForListRender() {
     for (let waited = 0; waited < 20000; waited += 400) {
       C.checkCancelled();
-      if (itemAnchors().length > 0) return true;
+      if (viewerAnchors().length > 0) return true;
       const text = (document.body && document.body.textContent) || "";
-      if (/購入した(作品|コンテンツ)がありません|表示する(作品|コンテンツ)がありません|0\s*件/.test(text)) {
+      if (/購入した(作品|コンテンツ)がありません|表示する(作品|コンテンツ)がありません/.test(text)) {
         return false;
       }
       await C.sleep(400);
     }
-    return itemAnchors().length > 0;
+    return viewerAnchors().length > 0;
   }
 
   function cleanText(el) {
     return el ? (el.textContent || "").replace(/\s+/g, " ").trim() : "";
   }
 
-  // 1ページ分を rows (work_id → 行) へマージし、このページで見えた ID 数を返す
-  function extractListPage(rows) {
-    const seen = new Set();
-    for (const a of itemAnchors()) {
-      const m = new URL(a.getAttribute("href"), location.href).pathname.match(ITEM_RE);
-      if (!m) continue;
-      const workId = m[1];
-      seen.add(workId);
-
-      // アイテムのコンテナ (画像か著者リンクを含む階層まで遡る)
-      let container = a;
-      for (let i = 0; i < 6 && container.parentElement; i++) {
-        if (
-          container.querySelector &&
-          (container.querySelector("img") ||
-            container.querySelector('a[href*="artists="]'))
-        ) {
-          break;
-        }
-        container = container.parentElement;
-      }
-
-      const rec = rows[workId] || {
-        source: SOURCE,
-        work_id: workId,
-        title: "",
-        creator: "",
-        category: "book",
-        purchase_date: "", // ストアには表示が無い (購入明細で後から埋める)
-        cover_url: "",
-        detail_url: "https://store.komiflo.com/item/" + workId,
-      };
-
-      if (container && container.querySelector) {
-        if (!rec.cover_url) {
-          const img = container.querySelector("img");
-          if (img) {
-            const src = img.getAttribute("data-src") || img.getAttribute("src") || "";
-            if (src) {
-              try {
-                rec.cover_url = K.stripSignedUrl(new URL(src, location.href).href) || "";
-              } catch (e) {
-                rec.cover_url = "";
-              }
-            }
-          }
-        }
-        if (!rec.title) {
-          const titleEl = container.querySelector(
-            '[class*="title"], [class*="Title"]'
-          );
-          if (titleEl) rec.title = cleanText(titleEl);
-        }
-        if (!rec.creator) {
-          const authorLink = container.querySelector('a[href*="artists="]');
-          if (authorLink) rec.creator = cleanText(authorLink);
-          if (!rec.creator) {
-            const authorEl = container.querySelector(
-              '[class*="author"], [class*="artist"], [class*="creator"]'
-            );
-            if (authorEl) rec.creator = cleanText(authorEl);
-          }
-        }
-      }
-      if (!rec.title) {
-        const t = cleanText(a);
-        if (t && !ACTION_LABELS.has(t)) rec.title = t;
-      }
-      if (!rec.title) {
-        const img = container && container.querySelector ? container.querySelector("img") : null;
-        if (img && img.getAttribute("alt")) rec.title = img.getAttribute("alt").trim();
-      }
-      rows[workId] = rec;
+  /*
+   * アイテムのコンテナを探す: ビューアリンクから祖先を辿り、著者リンク
+   * (artists=) を含み、かつビューアリンクがちょうど1つだけの階層を
+   * その作品の領域とする。上位の共通ラッパ (複数作品を含む) には
+   * 到達しないよう、ビューアリンクが2つ以上になった時点で諦める。
+   */
+  function findItemContainer(anchor) {
+    let el = anchor.parentElement;
+    for (let depth = 0; el && depth < 12; depth += 1, el = el.parentElement) {
+      if (viewerCountIn(el) !== 1) return null;
+      if (el.querySelector('a[href*="artists="]')) return el;
     }
-    return seen.size;
+    return null;
+  }
+
+  /*
+   * フォールバック: コンテナが見つからない場合、文書順でこのビューア
+   * リンクから次のビューアリンクまでの要素列をこの作品の領域とする
+   * (次のリンクを含む要素に当たったら、そこは次の作品の側なので打ち切る)。
+   */
+  function segmentElements(anchor, nextAnchor) {
+    const out = [];
+    if (!document.body) return out;
+    const walker = document.createTreeWalker(
+      document.body, NodeFilter.SHOW_ELEMENT
+    );
+    let started = false;
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node === anchor) {
+        started = true;
+        continue;
+      }
+      if (!started) continue;
+      if (nextAnchor && (node === nextAnchor || node.contains(nextAnchor))) {
+        break;
+      }
+      out.push(node);
+    }
+    return out;
+  }
+
+  /*
+   * 領域内のテキスト断片を集める。リーフ要素のテキストと、要素直下の
+   * テキストノード (タイトル文字列がバッジ等の子要素と同居する場合) を
+   * 対象とし、重複は呼び出し側 (pickTitle) で除く。
+   */
+  function textChunksOf(elements) {
+    const chunks = [];
+    const pushText = (s) => {
+      const t = (s || "").replace(/\s+/g, " ").trim();
+      if (t) chunks.push(t);
+    };
+    const visit = (el) => {
+      if (el.children.length === 0) pushText(el.textContent);
+      for (const node of el.childNodes) {
+        if (node.nodeType === 3) pushText(node.textContent);
+      }
+    };
+    for (const el of elements) {
+      visit(el);
+      for (const sub of el.querySelectorAll("*")) visit(sub);
+    }
+    return chunks;
+  }
+
+  // 領域内から表紙を拾う (無ければ空。一覧では取れないことが多く、
+  // その場合は作品ページの詳細収集が og:image で埋める)
+  function coverIn(elements) {
+    for (const el of elements) {
+      const imgs = el.querySelectorAll ? [el, ...el.querySelectorAll("img")] : [el];
+      for (const img of imgs) {
+        if (!img.getAttribute) continue;
+        const src = img.getAttribute("data-src") || img.getAttribute("src") || "";
+        if (src) {
+          try {
+            const u = K.stripSignedUrl(new URL(src, location.href).href);
+            if (u) return u;
+          } catch (e) {
+            /* 取れなければ次へ */
+          }
+        }
+      }
+      const styled = [el, ...(el.querySelectorAll ? el.querySelectorAll("[style]") : [])];
+      for (const s of styled) {
+        const m = /url\(["']?([^"')]+)["']?\)/.exec(s.getAttribute("style") || "");
+        if (m) {
+          try {
+            const u = K.stripSignedUrl(new URL(m[1], location.href).href);
+            if (u) return u;
+          } catch (e) {
+            /* 取れなければ次へ */
+          }
+        }
+      }
+    }
+    return "";
+  }
+
+  // 1作品分を rows へマージする
+  function extractItem(rows, anchor, nextAnchor) {
+    const workId = K.viewerWorkId(anchor.getAttribute("href"));
+    if (!workId) return;
+    const container = findItemContainer(anchor);
+    const scope = container ? [container] : segmentElements(anchor, nextAnchor);
+
+    let creator = "";
+    for (const el of scope) {
+      const link =
+        el.matches && el.matches('a[href*="artists="]')
+          ? el
+          : el.querySelector
+            ? el.querySelector('a[href*="artists="]')
+            : null;
+      if (link) {
+        creator = cleanText(link);
+        if (creator) break;
+      }
+    }
+    const title = K.pickTitle(textChunksOf(scope), [...ACTION_LABELS, creator]);
+
+    const rec = rows[workId] || {
+      source: SOURCE,
+      work_id: workId,
+      title: "",
+      creator: "",
+      category: "book",
+      purchase_date: "", // ストアには表示が無い (購入明細で後から埋める)
+      cover_url: "",
+      detail_url: K.detailUrlFor(workId),
+    };
+    if (!rec.title && title) rec.title = title;
+    if (!rec.creator && creator) rec.creator = creator;
+    if (!rec.cover_url) {
+      const cover = coverIn(scope);
+      if (cover) rec.cover_url = cover;
+    }
+    rows[workId] = rec;
+  }
+
+  // 1ページ分を rows へマージし、このページで見えた ID を文書順に返す
+  function extractListPage(rows) {
+    const anchors = viewerAnchors();
+    const ids = [];
+    anchors.forEach((a, i) => {
+      const workId = K.viewerWorkId(a.getAttribute("href"));
+      if (workId) ids.push(workId);
+      extractItem(rows, a, anchors[i + 1] || null);
+    });
+    return ids;
   }
 
   let advancingCatalog = false;
@@ -207,6 +294,11 @@
         return;
       }
       const currentPage = parseInt(params.get("page") || "0", 10) || 0;
+      if (currentPage < (job.page || 0)) {
+        // 期待より前のページに戻された = 範囲外のページ指定で先頭へ
+        // リダイレクトされたものとみなし、ここまでを全件として終端する
+        return finishCatalog(job);
+      }
       if (currentPage !== (job.page || 0)) {
         location.href = listUrl(job.page || 0);
         return;
@@ -214,19 +306,22 @@
       C.updateOverlay("購入一覧 " + (currentPage + 1) + "ページ目を描画待ち…");
       const hasItems = await waitForListRender();
       const rows = job.rows || {};
-      const found = hasItems ? extractListPage(rows) : 0;
+      const knownIds = Object.keys(rows);
+      const pageIds = hasItems ? extractListPage(rows) : [];
       job.rows = rows;
-      if (found === 0) {
-        // 空ページに到達 = 終端 (総件数表示が無いため、これが全件の根拠)
+      const fresh = K.newIdsAmong(knownIds, pageIds);
+      if (fresh.length === 0) {
+        // 新規の作品が1つも増えないページ = 終端 (総件数表示が無いため、
+        // これが全件の根拠。空ページでも、先頭へ戻された場合でも成立する)
         return finishCatalog(job);
       }
       C.updateOverlay(
-        "購入一覧 " + (currentPage + 1) + "ページ目: " + found +
+        "購入一覧 " + (currentPage + 1) + "ページ目: " + pageIds.length +
         "件 (累計 " + Object.keys(rows).length + "件)"
       );
       job.page = currentPage + 1;
       await saveJob(job);
-      if (job.page > 100) return finishCatalog(job); // 安全上限
+      if (job.page > 200) return finishCatalog(job); // 安全上限
       await C.pace(600);
       location.href = listUrl(job.page);
     } catch (e) {
@@ -262,8 +357,9 @@
     const summary =
       "完了: Komiflo " + list.length + "件を CSV に保存しました" +
       (noTitle ? " (うちタイトル未取得 " + noTitle + "件)" : "") +
-      "。サイト側に総件数表示が無いため、空ページ到達までの全ページ分を" +
-      "全件として扱っています。購入日はストアに表示が無いため空欄です" +
+      "。サイト側に総件数表示が無いため、新規の作品が増えなくなる" +
+      "ページまでの全ページ分を全件として扱っています。" +
+      "購入日はストアに表示が無いため空欄です" +
       " (購入明細コレクターで後から埋められます)。" +
       C.importSummary(imp);
     C.finishOverlay(summary, false);
