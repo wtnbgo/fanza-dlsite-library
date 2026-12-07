@@ -448,7 +448,7 @@ test("applyEnrichResult: ブックスの著者は空欄の場合だけ詳細の�
   assert.equal((await store.getWork(doujinKey)).creator, "");
 });
 
-test("repairBooksCreatorPlaceholders: 販売終了 / ---- の著者を空欄に戻す (冪等)", async () => {
+test("repairBooksCreatorPlaceholders: 販売終了 / 未購入続刊あり / ---- の著者を空欄に戻す (冪等)", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);
   const seed = async (source, workId, creator) => {
@@ -476,13 +476,17 @@ test("repairBooksCreatorPlaceholders: 販売終了 / ---- の著者を空欄に�
   await seed("fanza_books", "b2", "----");
   await seed("fanza_books", "b3", "実在の著者");
   await seed("fanza_books", "b4", "");
+  await seed("fanza_books", "b5", "未購入続刊あり");
   // ブックス以外は著者が同じ文言でも対象にしない
   await seed("fanza_doujin", "d_1", "販売終了");
+  await seed("fanza_doujin", "d_2", "未購入続刊あり");
 
   const r1 = await store.repairBooksCreatorPlaceholders();
-  assert.equal(r1.updated, 2);
+  assert.equal(r1.updated, 3);
   assert.equal((await store.getWork(model.workKey("fanza_books", "b1"))).creator, "");
   assert.equal((await store.getWork(model.workKey("fanza_books", "b2"))).creator, "");
+  assert.equal((await store.getWork(model.workKey("fanza_books", "b5"))).creator, "");
+  assert.equal((await store.getWork(model.workKey("fanza_doujin", "d_2"))).creator, "未購入続刊あり");
   assert.equal((await store.getWork(model.workKey("fanza_books", "b3"))).creator, "実在の著者");
   assert.equal((await store.getWork(model.workKey("fanza_doujin", "d_1"))).creator, "販売終了");
 

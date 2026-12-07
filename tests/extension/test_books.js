@@ -259,6 +259,32 @@ test("creatorFromLeafTexts: 販売終了で著者が続かなければ空にす�
   assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "");
 });
 
+test("creatorFromLeafTexts: 未購入続刊ありカードでは状態表示を読み飛ばして著者を拾う", () => {
+  // 未購入の続刊がある作品でも著者の位置に「未購入続刊あり」の状態
+  // 表示が出る (2026-12-07 ユーザー実地報告)。後ろに本物の著者が
+  // 続けば拾う
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "未購入続刊あり", isLink: false },
+    { text: "著者名", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "著者名");
+});
+
+test("creatorFromLeafTexts: 未購入続刊ありで著者が続かなければ空にする", () => {
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "未購入続刊あり", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "");
+});
+
 test("creatorFromLeafTexts: 著者なしプレースホルダ ---- は著者にしない", () => {
   // 著者表示が無い作品では著者の位置に "----" が出る
   // (照合済みの正本データで確認。例: b182asnw00207)
