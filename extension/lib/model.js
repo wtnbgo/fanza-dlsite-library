@@ -421,7 +421,7 @@ return lines.join("\r\n") + "\r\n";
 
 const SORT_KEYS = ["purchase_date", "title", "creator", "release_date", "added_date"];
 const FILTER_KEYS = [
-"q", "source", "category", "creator", "year",
+"q", "source", "category", "creator", "publisher", "label", "year",
 "read_status", "user_tag", "meta_tag", "enriched", "shelf",
 ];
 
@@ -447,6 +447,8 @@ if (!hit) return false;
 if (f.source && w.source!== f.source) return false;
 if (f.category && w.category!== f.category) return false;
 if (f.creator && w.creator!== f.creator) return false;
+if (f.publisher && w.publisher!== f.publisher) return false;
+if (f.label && w.label!== f.label) return false;
 if (f.year &&!(w.purchase_date || "").startsWith(f.year)) return false;
 if (f.read_status && w.read_status!== f.read_status) return false;
 if (f.enriched === "yes" &&!w.enriched_at) return false;

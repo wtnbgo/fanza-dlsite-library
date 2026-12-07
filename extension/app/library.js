@@ -164,13 +164,16 @@ function setSelectOptions(select, values, allLabel, current) {
 }
 
 async function buildFilterOptions() {
-  const [categories, creators, years, tax, shelves] = await Promise.all([
-    store.facetValues("category"),
-    store.facetValues("creator"),
-    store.purchaseYears(),
-    store.taxonomy(),
-    store.listShelves(),
-  ]);
+  const [categories, creators, publishers, labels, years, tax, shelves] =
+    await Promise.all([
+      store.facetValues("category"),
+      store.facetValues("creator"),
+      store.facetValues("publisher"),
+      store.facetValues("label"),
+      store.purchaseYears(),
+      store.taxonomy(),
+      store.listShelves(),
+    ]);
   const f = state.filters;
   setSelectOptions(
     $("f-source"),
@@ -180,6 +183,8 @@ async function buildFilterOptions() {
   );
   setSelectOptions($("f-category"), categories, "全種別", f.category);
   setSelectOptions($("f-creator"), creators, "全著者・サークル", f.creator);
+  setSelectOptions($("f-publisher"), publishers, "全出版社", f.publisher);
+  setSelectOptions($("f-label"), labels, "全レーベル", f.label);
   setSelectOptions($("f-year"), years, "全購入年", f.year);
   setSelectOptions(
     $("f-read_status"),
@@ -218,6 +223,8 @@ function readFilterForm() {
     source: $("f-source").value,
     category: $("f-category").value,
     creator: $("f-creator").value,
+    publisher: $("f-publisher").value,
+    label: $("f-label").value,
     year: $("f-year").value,
     read_status: $("f-read_status").value,
     user_tag: $("f-user_tag").value,

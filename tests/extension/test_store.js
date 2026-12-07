@@ -529,6 +529,72 @@ test("出版社・レーベル: キーワード検索と CSV の往復", async (
   assert.equal(w.label, "ユニークレーベル");
 });
 
+test("出版社・レーベル: 完全一致フィルタ (一覧のドロップダウン用)", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "fanza_books",
+      work_id: "b0000000001",
+      title: "本A",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "2026-01-01",
+      publisher: "出版社X",
+      label: "レーベルY",
+    },
+    {
+      source: "fanza_books",
+      work_id: "b0000000002",
+      title: "本B",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "2026-01-02",
+      publisher: "出版社X",
+      label: "レーベルZ",
+    },
+    {
+      source: "fanza_books",
+      work_id: "b0000000003",
+      title: "本C",
+      creator: "作者",
+      category: "コミック",
+      purchase_date: "2026-01-03",
+      publisher: "出版社W",
+      label: "レーベルY",
+    },
+    {
+      source: "komiflo",
+      work_id: "7",
+      title: "本D",
+      creator: "作者",
+      purchase_date: "2026-01-04",
+    },
+  ]);
+  const titles = (r) => r.works.map((w) => w.title).sort();
+  // 出版社の完全一致 (部分一致では当たらない)
+  assert.deepEqual(titles(await store.listWorks({ publisher: "出版社X" }, {})), ["本A", "本B"]);
+  assert.equal((await store.listWorks({ publisher: "出版社" }, {})).total, 0);
+  // レーベルの完全一致
+  assert.deepEqual(titles(await store.listWorks({ label: "レーベルY" }, {})), ["本A", "本C"]);
+  // 出版社 + レーベルの併用は AND
+  assert.deepEqual(
+    titles(await store.listWorks({ publisher: "出版社X", label: "レーベルY" }, {})),
+    ["本A"]
+  );
+  // キーワード (q) との併用も AND: q は出版社にも当たるが、レーベルでさらに絞れる
+  assert.deepEqual(
+    titles(await store.listWorks({ q: "出版社X", label: "レーベルZ" }, {})),
+    ["本B"]
+  );
+  assert.equal((await store.listWorks({ q: "本", publisher: "出版社W" }, {})).total, 1);
+  // 空文字はフィルタなし (出版社・レーベル未設定の作品も含む全件)
+  assert.equal((await store.listWorks({ publisher: "", label: "" }, {})).total, 4);
+  // フィルタキーとして保持される (表示状態の保存・復元の対象)
+  const f = model.emptyFilters();
+  assert.equal(f.publisher, "");
+  assert.equal(f.label, "");
+});
+
 test("export の往復で件数と本棚が一致する", async (t) => {
   const text = loadExport(t);
   if (text === null) return;
