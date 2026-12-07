@@ -506,6 +506,10 @@
    * ページ遷移 (ページネーションとフォールバック) をまたぐため、
    * 進捗は目録収集と同じく chrome.storage.session のジョブ状態
    * (キー: komiflo_item) に保持し、再開時は LC_JOB_CHECK で照合する。
+   * ジョブ状態にはハートビート (最終更新時刻・処理中の作品・結果数)
+   * も書き込み、ワーカーがツアーの生存を監視できるようにする
+   * (アラート表示中はページ側 JS が止まるため、ハートビートの停止
+   * 自体が異常の検出になる。監視と復旧はワーカー側の責務)。
    * 「i」経路で作品ビューに到達できなければ、同じ (温まった) タブの
    * location.assign(detail_url) で1回だけフォールバックする
    * (一覧を開いたタブから URL を開く分には開けることも実地確認
@@ -518,6 +522,8 @@
   const MENU_WAIT_MS = 3000; // メニュー内の「i」が出るまでの上限
   const ITEM_VIEW_WAIT_MS = 15000; // 「i」クリック後に作品ビューになるまでの上限
   const LIST_VIEW_WAIT_MS = 15000; // 戻る操作後に一覧が戻るまでの上限
+  const TOUR_HEARTBEAT_MS = 5000; // ハートビートの書き込み間隔 (長い待ちの間もこの周期で書く)
+  const TOUR_LIST_SETTLE_MS = 4000; // 一覧の描画後、最初のメニュークリックまでの追加の待ち
 
   function gridListUrl(page) {
     return "https://store.komiflo.com" + LIST_PATH + "?page=" + page;
@@ -533,15 +539,63 @@
     }
   }
 
+  /*
+   * ハートビート: ワーカーのウォッチドッグがツアーの生存判定に使う。
+   * ジョブ状態を保存するたびに (＝ツアーの各ステップで) 刻み直し、
+   * 長い描画待ちの間はインターバルでも定期的に刻む。アラートが
+   * 表示されるとページ側の JS (インターバル含む) が止まるため、
+   * ハートビートが古いままになること自体が異常の合図になる。
+   */
+  function tourHeartbeatStamp(job) {
+    return {
+      at: Date.now(),
+      current: job.inflight
+        ? String(job.inflight.work_id)
+        : job.currentWorkId || "",
+      doneCount: Object.keys(job.results || {}).length,
+    };
+  }
+
   async function saveTourJob(job) {
     const js = C.jobState();
     if (!js) return;
     try {
-      if (job) await js.save(TOUR_SOURCE, job);
-      else await js.clear(TOUR_SOURCE);
+      if (job) {
+        job.heartbeat = tourHeartbeatStamp(job);
+        await js.save(TOUR_SOURCE, job);
+      } else {
+        await js.clear(TOUR_SOURCE);
+      }
     } catch (e) {
       /* 保存できない環境では継続不可 */
     }
+  }
+
+  /*
+   * 実行中ツアーのジョブオブジェクトへの参照と、ハートビートの
+   * インターバル。保存は常にこの同一オブジェクト経由で行われる
+   * ため、インターバルの書き込みがツアー本体の新しい状態を古い
+   * スナップショットで上書きすることはない。
+   */
+  let tourHeartbeatTimer = null;
+  let tourHeartbeatJob = null;
+
+  function startTourHeartbeat(job) {
+    if (job) tourHeartbeatJob = job;
+    if (tourHeartbeatTimer) return;
+    tourHeartbeatTimer = setInterval(() => {
+      const j = tourHeartbeatJob;
+      if (!j || !j.jobId) return;
+      saveTourJob(j); // 結果は待たない (生存通知が目的)
+    }, TOUR_HEARTBEAT_MS);
+  }
+
+  function stopTourHeartbeat() {
+    if (tourHeartbeatTimer) {
+      clearInterval(tourHeartbeatTimer);
+      tourHeartbeatTimer = null;
+    }
+    tourHeartbeatJob = null;
   }
 
   // 対象作品のうち、結果がまだ記録されていないものを返す
@@ -759,6 +813,7 @@
    */
   async function tourVisitItem(job, item) {
     const workId = String(item.work_id);
+    job.currentWorkId = workId; // ハートビート用 (処理中の作品)
     const anchor = findAnchorFor(workId);
     if (!anchor) {
       // 呼び出し側で確認した直後に一覧が再描画されて消えた場合の保険
@@ -872,6 +927,8 @@
     }
     C.state.jobId = job.jobId;
     const target = String(job.inflight.work_id);
+    job.currentWorkId = target; // ハートビート用 (処理中の作品)
+    startTourHeartbeat(job);
     try {
       C.checkStopConditions(document, location.href);
       if (target !== String(workId)) {
@@ -932,6 +989,7 @@
     }
     C.state.jobId = job.jobId;
     const target = String(job.inflight.work_id);
+    startTourHeartbeat(job);
     job.inflight = null;
     await recordTourResult(job, target, {
       ok: false,
@@ -942,6 +1000,7 @@
 
   // ツアー完了: 作品ごとの結果リストを付けて LC_DONE を送る
   async function finishTour(job) {
+    stopTourHeartbeat();
     const agg = K.summariseTourResults(job.pending, job.results || {});
     const summary =
       "Komiflo 作品詳細ツアー完了: " +
@@ -964,6 +1023,7 @@
 
   // ツアー自体の失敗 (キャンセル・停止条件・一覧が表示されない等)
   async function failTour(job, summary) {
+    stopTourHeartbeat();
     if (job) await saveTourJob(null);
     C.finishOverlay(summary, true);
     C.saveResult({
@@ -991,25 +1051,37 @@
       return;
     }
     C.state.jobId = job.jobId;
+    startTourHeartbeat(job);
     C.createOverlay("統合蔵書コレクター: Komiflo 作品詳細");
     try {
       C.checkStopConditions(document, location.href);
       // 一覧へ戻ってきた時点で訪問中マークが残っていたら、結果が
       // 記録済みなら掃除し、未記録なら失敗として記録する
-      // (作品ページ側で処理できずに戻ってきたケース)
+      // (作品ページ側で処理できずに戻ってきたケース)。
+      // ワーカーのウォッチドッグがエラーページ滞留を検出して一覧へ
+      // 戻した場合は errorReturn フラグが立っており、失敗理由は
+      // エラーページ行きとして記録する。
       if (job.inflight) {
         const inflightId = String(job.inflight.work_id);
+        const wasErrorReturn = !!job.errorReturn;
         job.inflight = null;
+        job.errorReturn = false;
         if ((job.results || {})[inflightId]) {
           await saveTourJob(job);
         } else if (
           !(await recordTourResult(job, inflightId, {
             ok: false,
-            reason: "作品ページを表示できませんでした",
+            reason: wasErrorReturn
+              ? "サイトのエラーページに移動しました"
+              : "作品ページを表示できませんでした",
           }))
         ) {
           return;
         }
+      } else if (job.errorReturn) {
+        // 訪問中マークが無いのにフラグだけ残っていたら掃除する
+        job.errorReturn = false;
+        await saveTourJob(job);
       }
       const params = new URL(location.href).searchParams;
       if (params.get("th") === "thlist") {
@@ -1047,6 +1119,11 @@
         // 空のページは終端として扱う
         return finishTour(job);
       }
+      // 一覧の描画が終わってから少し置いて、最初のメニュークリックに
+      // 移る (waitForListRender でグリッドのカード (ビューアリンク) が
+      // 揃うまでは待っているが、描画直後のクリックはサイト側の
+      // 準備が追いつかず取りこぼされることがあるため)
+      await C.sleep(TOUR_LIST_SETTLE_MS);
       // このページにある未処理の作品を順に訪問する
       while (true) {
         C.checkCancelled();
@@ -1132,7 +1209,15 @@
       if (!msg.jobId || typeof msg.jobId !== "string") return;
       (async () => {
         const existing = await loadTourJob();
-        if (existing && existing.jobId === msg.jobId) return; // 実行中 (再送)
+        if (existing && existing.jobId === msg.jobId) {
+          // 同じジョブ ID の再送。ツアー実行中のページでは
+          // advanceTour 側の多重起動ガードが働くため何もしない。
+          // ワーカーが停滞復旧でタブを作り直した場合は、新しい
+          // ページでこの再送が再開の引き金になる (保存済みの
+          // ジョブ状態から続きを進める)。
+          advanceTour();
+          return;
+        }
         const pending = [];
         for (const it of Array.isArray(msg.items) ? msg.items : []) {
           if (!it || !it.work_id) continue;
@@ -1154,6 +1239,8 @@
           page: startPage,
           listUrl: location.href,
           inflight: null,
+          errorReturn: false,
+          currentWorkId: "",
           total: pending.length,
         });
         advanceTour();

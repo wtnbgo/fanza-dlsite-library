@@ -503,3 +503,56 @@ test("summariseTourResults: 空の対象と不正な行では 0 件になる", (
   const agg = K.summariseTourResults([{ work_id: "" }, null, {}], null);
   assert.deepEqual(agg, { list: [], okCount: 0, failCount: 0 });
 });
+
+test("tourWatchdogAction: 順調な間は none", () => {
+  const base = {
+    now: 100000,
+    lastBeatAt: 95000,
+    onErrorPage: false,
+    errorSince: 0,
+    recreations: 0,
+    maxRecreations: 2,
+    errorUrlMs: 10000,
+    stallMs: 120000,
+  };
+  assert.equal(K.tourWatchdogAction(base), "none");
+  // エラーページに着いた直後 (滞留時間が短い) もまだ様子見
+  assert.equal(
+    K.tourWatchdogAction({ ...base, onErrorPage: true, errorSince: 95000 }),
+    "none"
+  );
+});
+
+test("tourWatchdogAction: エラーページ滞留が長ければ recover-error (停滞より優先)", () => {
+  const act = K.tourWatchdogAction({
+    now: 200000,
+    lastBeatAt: 0, // ハートビートも止まっているが、まず一覧へ戻す
+    onErrorPage: true,
+    errorSince: 100000,
+    recreations: 0,
+    maxRecreations: 2,
+    errorUrlMs: 10000,
+    stallMs: 120000,
+  });
+  assert.equal(act, "recover-error");
+});
+
+test("tourWatchdogAction: ハートビート停止で recreate、上限後は giveup", () => {
+  const base = {
+    now: 200000,
+    lastBeatAt: 1000,
+    onErrorPage: false,
+    errorSince: 0,
+    maxRecreations: 2,
+    errorUrlMs: 10000,
+    stallMs: 120000,
+  };
+  assert.equal(K.tourWatchdogAction({ ...base, recreations: 0 }), "recreate");
+  assert.equal(K.tourWatchdogAction({ ...base, recreations: 1 }), "recreate");
+  assert.equal(K.tourWatchdogAction({ ...base, recreations: 2 }), "giveup");
+  // ハートビートが新しい場合は停滞とみなさない
+  assert.equal(
+    K.tourWatchdogAction({ ...base, lastBeatAt: 199000, recreations: 2 }),
+    "none"
+  );
+});

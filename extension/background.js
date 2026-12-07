@@ -726,35 +726,297 @@ async function runCatalogStep(source, stepLabel) {
  * ツアーコレクター (content/komiflo.js) にカード→メニュー→「i」
  * の順に辿らせる。ツアーは作品ごとの結果を1回の LC_DONE で返し、
  * 成功分の拡張メタはコレクターがその場で LC_APPLY_ENRICHMENT
- * (従来の適用経路) により適用する。ワーカーはタブを開いて開始し、
- * 完了を待ってタブを閉じるだけである。
+ * (従来の適用経路) により適用する。
+ *
+ * ワーカーはツアーの間、タブとハートビートを監視する
+ * (ウォッチドッグ)。実地では、サイト側のアラート "{}" → /error/404
+ * のあとページ側の復帰処理が発火せず、ジョブが「収集中…」のまま
+ * 固まる事象があった (2026-12-07)。アラート表示中はページ側 JS が
+ * 全て止まるため、ページ側だけに復旧を任せることはできない:
+ * - タブが /error/... に一定時間留まれば、ワーカーがタブを一覧へ
+ *   戻す (ページ側は一覧への再入場時に、訪問中だった作品を
+ *   エラーページ行きの失敗として記録して続ける)
+ * - ハートビート (コンテンツスクリプトがジョブ状態へ書く生存通知)
+ *   が一定時間止まれば、タブを閉じて (アラートも消える) 新しい
+ *   タブでツアーを再開する。再開はジョブ状態に保存済みの結果を
+ *   引き継ぎ、未処理の作品だけを対象にする
+ * - タブの再作成が上限に達したら、ここまでの部分結果でジョブを
+ *   終える (全体の10分上限と強制終了は従来どおり最終防波堤)
  */
 const KOMIFLO_LIST_URL = "https://store.komiflo.com/item/list/mycontents";
+
+const TOUR_POLL_MS = 5 * 1000; // ウォッチドッグの監視間隔
+const TOUR_ERROR_URL_MS = 10 * 1000; // /error/ に留まったらワーカーが一覧へ戻すまでの時間
+const TOUR_STALL_MS = 120 * 1000; // ハートビートがこの時間止まったら停滞とみなす
+const TOUR_MAX_RECREATIONS = 2; // 停滞復旧でのタブ再作成の上限
+
+// ツアーのジョブ状態 (chrome.storage.session) へのワーカー側アクセス
+function tourJobState() {
+  return jobLib.createJobState(chrome.storage.session);
+}
+
+async function loadTourJobState() {
+  try {
+    return await tourJobState().load("komiflo_item");
+  } catch (e) {
+    return null;
+  }
+}
+
+// 保存済みジョブ状態が一覧 URL を持っていればそれを、無ければ
+// 既定の一覧 URL を返す (ワーカーがタブを戻す・作り直す先)
+function tourListUrlOf(state) {
+  const u = state && typeof state.listUrl === "string" ? state.listUrl : "";
+  return u.startsWith(KOMIFLO_LIST_URL) ? u : KOMIFLO_LIST_URL;
+}
+
+/*
+ * エラーページ滞留の復帰: ジョブ状態に errorReturn フラグを立てて
+ * から、ワーカーがタブを一覧へ戻す。ページ側スクリプトがエラー
+ * ページで動いている場合は向こうの復帰処理と競合しうるが、遷移先
+ * は同じ一覧であり、失敗の記録は一覧への再入場時に訪問中マークを
+ * 掃除する側が一元的に行うため、二重記録にはならない。
+ */
+async function returnTourTabToList(sup, state) {
+  try {
+    const cur =
+      state && state.jobId === sup.jobId ? state : await loadTourJobState();
+    if (cur && cur.jobId === sup.jobId && cur.inflight) {
+      cur.errorReturn = true;
+      await tourJobState().save("komiflo_item", cur);
+    }
+  } catch (e) {
+    /* フラグを書けなくても遷移自体は試みる */
+  }
+  try {
+    await chrome.tabs.update(sup.tabId, { url: tourListUrlOf(state) });
+  } catch (e) {
+    /* ダイアログ等で遷移できない場合は停滞検出 (タブ再作成) に任せる */
+  }
+}
+
+/*
+ * 停滞復旧: 固まったタブを閉じて (表示中のアラートも一緒に消える)、
+ * 新しいタブでツアーを再開する。訪問中だった作品は「処理が中断
+ * されました」の失敗としてジョブ状態に記録し、再開後のツアーは
+ * 未処理の作品だけを対象にする。完了待ち (waitForDone) のタブ照合は、
+ * 旧タブを閉じる前に新しいタブへ付け替える (旧タブの削除を
+ * 「タブが閉じられた」と誤判定してジョブを落とさないため)。
+ */
+async function recreateTourTab(sup, items, state) {
+  let listUrl = KOMIFLO_LIST_URL;
+  try {
+    const cur =
+      state && state.jobId === sup.jobId ? state : await loadTourJobState();
+    if (cur && cur.jobId === sup.jobId) {
+      if (cur.inflight) {
+        const id = String(cur.inflight.work_id);
+        cur.results = cur.results || {};
+        if (!cur.results[id]) {
+          cur.results[id] = { ok: false, reason: "処理が中断されました" };
+        }
+        cur.inflight = null;
+      }
+      cur.errorReturn = false;
+      await tourJobState().save("komiflo_item", cur);
+      listUrl = tourListUrlOf(cur);
+    }
+  } catch (e) {
+    /* 状態を引き継げなくても、再開自体は試みる (状態が無ければ新規開始になる) */
+  }
+  const oldTabId = sup.tabId;
+  const newTab = await chrome.tabs.create({ url: listUrl, active: true });
+  sup.tabId = newTab.id;
+  const waiter = doneWaiters.get("komiflo_item");
+  if (waiter) waiter.tabId = newTab.id;
+  await jobRegistry.register("komiflo_item", sup.jobId, newTab.id);
+  if (oldTabId != null && oldTabId !== newTab.id) {
+    try {
+      await chrome.tabs.remove(oldTabId);
+    } catch (e) {
+      /* 既に閉じられている場合は何もしない */
+    }
+  }
+  try {
+    await waitForTabComplete(newTab.id, listUrl);
+  } catch (e) {
+    /* 読み込み待ちが失敗しても、開始メッセージ側のリトライに任せる */
+  }
+  await sleepMs(TAB_SETTLE_MS);
+  // 同じジョブ ID で送り直す。保存済みのジョブ状態があるページでは
+  // 再開として扱われ、無いページでは新規のツアーとして始まる
+  await sendStart(newTab.id, "komiflo_item", "Komiflo 作品詳細", sup.jobId, { items });
+}
+
+/*
+ * 復旧の上限に達した場合の終了処理: ここまでの部分結果 (ジョブ状態
+ * に保存済み) から、通常の LC_DONE と同じ形の結果を組み立てて返す。
+ * ぶら下がったツアー状態は掃除しておく (残すと、次に一覧を開いた
+ * ときに死んだジョブを再開しようとする)。
+ */
+async function finishTourInterrupted(sup, items, state) {
+  const results = {};
+  try {
+    const cur =
+      state && state.jobId === sup.jobId ? state : await loadTourJobState();
+    if (cur && cur.jobId === sup.jobId) {
+      Object.assign(results, cur.results || {});
+      if (cur.inflight) {
+        const id = String(cur.inflight.work_id);
+        if (!results[id]) {
+          results[id] = { ok: false, reason: "処理が中断されました" };
+        }
+      }
+    }
+    await tourJobState().clear("komiflo_item");
+  } catch (e) {
+    /* 集計だけは続ける */
+  }
+  const agg = komifloLib.summariseTourResults(items, results);
+  cancelDoneWaiter("komiflo_item");
+  return {
+    source: "komiflo_item",
+    ok: true,
+    interrupted: true,
+    summary:
+      "サイト側のエラーで中断しました（成功" +
+      agg.okCount +
+      "件・失敗" +
+      agg.failCount +
+      "件）",
+    results: agg.list,
+    jobId: sup.jobId,
+  };
+}
+
+/*
+ * ツアーのウォッチドッグ本体。LC_DONE の到着を待ちながら、一定
+ * 間隔でタブの現在地とハートビートを確認し、必要に応じて復帰・
+ * 再開・打ち切りを行う (判断規則は lib/komiflo.js の
+ * tourWatchdogAction)。LC_DONE 側が終われば (完了・タイムアウト・
+ * タブ閉鎖・強制終了) その結果をそのまま返す/投げる。
+ */
+async function superviseKomifloTour(done, sup, items) {
+  let settled = false;
+  let result = null;
+  let error = null;
+  done.then(
+    (r) => {
+      settled = true;
+      result = r;
+    },
+    (e) => {
+      settled = true;
+      error = e;
+    }
+  );
+  while (!settled) {
+    // 完了・強制終了への反応を鈍らせないよう、短い刻みで待つ
+    for (let i = 0; i < TOUR_POLL_MS / 500 && !settled; i++) {
+      await sleepMs(500);
+    }
+    if (settled) break;
+    const state = await loadTourJobState();
+    if (
+      state &&
+      state.jobId === sup.jobId &&
+      state.heartbeat &&
+      typeof state.heartbeat.at === "number" &&
+      state.heartbeat.at > sup.lastBeat
+    ) {
+      sup.lastBeat = state.heartbeat.at;
+    }
+    let tab = null;
+    try {
+      tab = await chrome.tabs.get(sup.tabId);
+    } catch (e) {
+      tab = null;
+    }
+    if (!tab) {
+      // タブが消えている。完了待ち側のタブ削除監視が LC_DONE 待ちを
+      // settle するはずなので、次のループで error として拾う
+      // (万一 settle しなくても全体の制限時間が最終防波堤になる)
+      continue;
+    }
+    let pathname = "";
+    try {
+      pathname = new URL(tab.url || "").pathname;
+    } catch (e) {
+      /* URL として解釈できなければ監視対象外として扱う */
+    }
+    if (pathname.startsWith("/error/")) {
+      if (!sup.errorSince) sup.errorSince = Date.now();
+    } else {
+      sup.errorSince = 0;
+    }
+    const action = komifloLib.tourWatchdogAction({
+      now: Date.now(),
+      lastBeatAt: sup.lastBeat,
+      onErrorPage: pathname.startsWith("/error/"),
+      errorSince: sup.errorSince,
+      recreations: sup.recreations,
+      maxRecreations: TOUR_MAX_RECREATIONS,
+      errorUrlMs: TOUR_ERROR_URL_MS,
+      stallMs: TOUR_STALL_MS,
+    });
+    if (action === "recover-error") {
+      await returnTourTabToList(sup, state);
+      sup.errorSince = 0;
+      sup.lastBeat = Date.now(); // 復帰直後は停滞判定をリセットする
+    } else if (action === "recreate") {
+      sup.recreations += 1;
+      await setJobStatus({
+        step: "作品詳細",
+        message:
+          "Komiflo 作品詳細の応答が止まったため、タブを作り直して再開します (" +
+          sup.recreations +
+          "/" +
+          TOUR_MAX_RECREATIONS +
+          ")…",
+      });
+      await recreateTourTab(sup, items, state);
+      sup.errorSince = 0;
+      sup.lastBeat = Date.now();
+    } else if (action === "giveup") {
+      return finishTourInterrupted(sup, items, state);
+    }
+  }
+  if (error) throw error;
+  return result;
+}
 
 // Komiflo 作品詳細ツアーの1ステップ: 購入一覧 (グリッド表示) の
 // タブを開き、対象作品を渡してツアーを開始し、LC_DONE を待つ。
 // タブはこのステップが所有し、終了時 (完了・失敗・強制終了) に
-// 必ず閉じる。全体の上限は目録ステップと同じ10分 (ツアー側は
-// LC_PROGRESS で進捗を送るため、ポップアップに途中経過が出る)。
+// 必ず閉じる (停滞復旧で作り直した場合は、その時点のタブを閉じる)。
+// 全体の上限は目録ステップと同じ10分。ツアーの間はウォッチドッグ
+// (superviseKomifloTour) がタブとハートビートを監視する。
 async function runKomifloTourStep(items) {
   await setJobStatus({
     step: "作品詳細",
     message: "Komiflo 購入一覧 (グリッド表示) を開いています…",
   });
+  const sup = {
+    jobId: jobLib.newJobId(),
+    tabId: null,
+    recreations: 0,
+    errorSince: 0,
+    lastBeat: Date.now(),
+  };
   const tab = await chrome.tabs.create({ url: KOMIFLO_LIST_URL, active: true });
+  sup.tabId = tab.id;
   try {
-    await waitForTabComplete(tab.id, KOMIFLO_LIST_URL);
-    await sleepMs(TAB_SETTLE_MS);
-    const jobId = jobLib.newJobId();
-    await jobRegistry.register("komiflo_item", jobId, tab.id);
+    await jobRegistry.register("komiflo_item", sup.jobId, tab.id);
     const done = waitForDone("komiflo_item", CATALOG_STEP_TIMEOUT_MS, "Komiflo 作品詳細", {
-      jobId,
+      jobId: sup.jobId,
       tabId: tab.id,
     });
     try {
-      await sendStart(tab.id, "komiflo_item", "Komiflo 作品詳細", jobId, { items });
+      await waitForTabComplete(tab.id, KOMIFLO_LIST_URL);
+      await sleepMs(TAB_SETTLE_MS);
+      await sendStart(tab.id, "komiflo_item", "Komiflo 作品詳細", sup.jobId, { items });
       await setJobStatus({ step: "作品詳細", message: "Komiflo 作品詳細を収集中…" });
-      const result = await done;
+      const result = await superviseKomifloTour(done, sup, items);
       if (!result.ok) {
         throw namedError("StepError", result.summary || "Komiflo 作品詳細の収集が失敗しました");
       }
@@ -766,10 +1028,12 @@ async function runKomifloTourStep(items) {
       await jobRegistry.clear("komiflo_item");
     }
   } finally {
-    try {
-      await chrome.tabs.remove(tab.id);
-    } catch (e) {
-      /* 既に閉じられている場合は何もしない */
+    if (sup.tabId != null) {
+      try {
+        await chrome.tabs.remove(sup.tabId);
+      } catch (e) {
+        /* 既に閉じられている場合は何もしない */
+      }
     }
   }
 }
@@ -814,7 +1078,14 @@ async function collectKomifloItemDetails() {
     if (r && r.work_id) byId[String(r.work_id)] = r;
   }
   const agg = komifloLib.summariseTourResults(items, byId);
-  return { total: items.length, okCount: agg.okCount, failCount: agg.failCount };
+  return {
+    total: items.length,
+    okCount: agg.okCount,
+    failCount: agg.failCount,
+    // ウォッチドッグが復旧を諦めて部分結果で終えた場合は、その旨の
+    // メッセージをジョブの最終表示として使う
+    interruptedSummary: result.interrupted ? result.summary || "" : "",
+  };
 }
 
 function startKomifloItemsJob() {
@@ -823,6 +1094,7 @@ function startKomifloItemsJob() {
     if (r.total === 0) {
       return "詳細未収集の Komiflo 作品はありません";
     }
+    if (r.interruptedSummary) return r.interruptedSummary;
     return (
       "Komiflo 作品詳細: " + r.okCount + "件取り込み、" + r.failCount + "件失敗" +
       (r.failCount > 0 ? " (失敗した作品は次回の実行で再試行されます)" : "")

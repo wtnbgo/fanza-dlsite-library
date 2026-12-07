@@ -10,7 +10,8 @@
  *   読めない。詳細収集は描画済みページ上のコンテンツスクリプトが担う
  * ここには DOM に依存しない純粋関数 (署名付き URL の処理、一覧の
  * ビューアリンクからの ID 抽出・タイトル選択・終端判定・ページネーション、
- * 日付正規化、明細タイトル→日付の突き合わせ) だけを置く。
+ * 日付正規化、明細タイトル→日付の突き合わせ、ツアーの集計と
+ * ウォッチドッグ判断) だけを置く。
  * ブラウザでは self.__lcKomiflo、Node では module.exports として公開する。
  */
 (function (root, factory) {
@@ -289,6 +290,42 @@
     return { list, okCount, failCount: list.length - okCount };
   }
 
+  /*
+   * 作品詳細ツアーのワーカー側ウォッチドッグの判断 (純粋関数)。
+   * ワーカーはツアーのタブと、コンテンツスクリプトがジョブ状態へ
+   * 書き込むハートビートを定期的に確認し、次のいずれかを返す:
+   * - "recover-error": タブがサイトのエラーページ (/error/...) に
+   *   一定時間留まっている。ページ側の復帰処理が動いていない
+   *   (スクリプトがエラーページで動かない、アラートで止まっている等)
+   *   ため、ワーカーがタブを一覧へ戻して復帰させる
+   * - "recreate": ハートビートが一定時間止まっている (アラートで
+   *   ページ側 JS が止まっている、スクリプトが死んでいる等)。
+   *   タブを閉じて新しいタブでツアーを再開する
+   * - "giveup": タブの再作成が上限に達した。それ以上の復旧はせず、
+   *   ここまでの部分結果でジョブを終える
+   * - "none": 様子見を続ける
+   * 入力: { now, lastBeatAt, onErrorPage, errorSince, recreations,
+   *         maxRecreations, errorUrlMs, stallMs } (時刻は epoch ms、
+   * errorSince はエラーページ滞留の起点、無ければ 0)。
+   * エラーページ復帰を停滞判定より優先する (エラーページでは
+   * ハートビートも止まるため、先に一覧へ戻す方が復帰が早い)。
+   */
+  function tourWatchdogAction(opts) {
+    const o = opts || {};
+    const now = typeof o.now === "number" ? o.now : 0;
+    const errorUrlMs = o.errorUrlMs > 0 ? o.errorUrlMs : 10000;
+    const stallMs = o.stallMs > 0 ? o.stallMs : 120000;
+    const maxRecreations = o.maxRecreations >= 0 ? o.maxRecreations : 2;
+    if (o.onErrorPage && o.errorSince && now - o.errorSince > errorUrlMs) {
+      return "recover-error";
+    }
+    const lastBeatAt = typeof o.lastBeatAt === "number" ? o.lastBeatAt : 0;
+    if (now - lastBeatAt > stallMs) {
+      return (o.recreations || 0) >= maxRecreations ? "giveup" : "recreate";
+    }
+    return "none";
+  }
+
   return {
     SOURCE,
     stripSignedUrl,
@@ -298,6 +335,7 @@
     newIdsAmong,
     maxListPage,
     summariseTourResults,
+    tourWatchdogAction,
     normaliseReceiptDate,
     extractReceiptDate,
     containsReceiptDate,
