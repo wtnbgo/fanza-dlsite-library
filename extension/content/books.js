@@ -3,33 +3,98 @@
  * FANZAブックス (book.dmm.co.jp/shelf/) 収集
  *
  * 一覧は購入日の新しい順・20件/ページの番号式ページネーション。
- * ページネーション UI には href が無く JS 駆動で遷移するため、href からは
- * 次ページを辿れない。1ページ目を現在の DOM から取り、2ページ目以降は
- * URL の page パラメータ (?page=N) を組み立てて同一オリジンの
- * fetch + DOMParser で辿る。
- * 一覧で取れるのは表紙・タイトル・著者・商品リンクのみで、購入日は無いため空にする。
- * work_id は商品リンク /product/{数字}/{コード}/ のコード側。
+ * 本棚はクライアント側で描画されるため、fetch した HTML には商品
+ * リンクが含まれず、fetch + DOMParser では1ページも取れない (実地で
+ * 確認)。そのため DLsite / Komiflo と同じく、実際に ?page=N へタブ
+ * 遷移して描画済み DOM から読む方式にする。ページネーション UI は
+ * href を持たない JS 駆動なので、遷移先 URL は page パラメータを
+ * 付け替えて組み立てる。
+ * 進捗は拡張機能側ストレージ (chrome.storage.session) に保持して
+ * 遷移をまたいで継続する。ページ自身のストレージには置かない
+ * (サイト側スクリプトからジョブを偽造されないようにするため)。
+ * 再開にはサービスワーカー発行のジョブ ID の照合を通す。
+ * 一覧で取れるのは表紙・タイトル・著者・商品リンクのみで、購入日は
+ * 無いため空にする。work_id は商品リンク /product/{数字}/{コード}/
+ * のコード側。
  */
 (function () {
   const C = window.__lcCore;
-  if (!C) return;
+  const B = window.__lcBooks;
+  if (!C || !B) return;
   const SOURCE = "fanza_books";
-  const PAGE_SIZE = 20; // 本棚は20件/ページ (総ページ数 = ceil(総件数 / 20))
 
   const PRODUCT_RE = /\/product\/\d+\/([a-z0-9]+)\//i;
 
-  // 1ページ分の文書から作品行を取り出す。rows は Map (work_id → 行)。
-  function extractPage(doc, rows) {
+  async function loadJob() {
+    const js = C.jobState();
+    if (!js) return null;
+    try {
+      return await js.load(SOURCE);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function saveJob(job) {
+    const js = C.jobState();
+    if (!js) return;
+    try {
+      if (job) await js.save(SOURCE, job);
+      else await js.clear(SOURCE);
+    } catch (e) {
+      /* 保存できない環境では継続不可 */
+    }
+  }
+
+  // 商品リンク (/product/ を含むアンカー) の数。描画完了の目安に使う。
+  function productAnchorCount() {
+    let n = 0;
+    for (const a of document.querySelectorAll('a[href*="/product/"]')) {
+      if (PRODUCT_RE.test(a.getAttribute("href") || "")) n += 1;
+    }
+    return n;
+  }
+
+  /*
+   * 本棚の描画が終わるまで待つ。商品リンクが出て、数が安定したら
+   * 完了とする (遅れて流れ込む描画の途中で抽出しないため)。
+   * リンクが1つも出ないままなら制限時間いっぱい待って false を返す
+   * (空の本棚や、想定外のページでは抽出結果が0件として扱われる)。
+   */
+  async function waitForRender() {
+    let last = -1;
+    let stable = 0;
+    for (let waited = 0; waited < 20000; waited += 400) {
+      C.checkCancelled();
+      const n = productAnchorCount();
+      if (n > 0 && n === last) {
+        stable += 1;
+        if (stable >= 2) return true;
+      } else {
+        stable = 0;
+        last = n;
+      }
+      await C.sleep(400);
+    }
+    return productAnchorCount() > 0;
+  }
+
+  // 現在の文書から作品行を取り出す (このページで初出のものだけ、
+  // 先勝ち)。戻り値は行の配列で、マージは lib/books.js の mergeRows。
+  function extractPage(doc) {
+    const out = [];
+    const seen = new Set();
     const anchors = doc.querySelectorAll('a[href*="/product/"]');
     for (const a of anchors) {
       const href = a.getAttribute("href") || "";
       const m = href.match(PRODUCT_RE);
       if (!m) continue;
-      // コードの大文字小文字ゆれで Map キーが分かれて二重行にならないよう、
-      // 抽出時点で小文字に統一する (lib/model.js の normaliseWorkId と同じ規則。
-      // ストア側でも同じ正規化がかかる二重防御)
+      // コードの大文字小文字ゆれでキーが分かれて二重行にならないよう、
+      // 抽出時点で小文字に統一する (lib/model.js の normaliseWorkId と
+      // 同じ規則。ストア側でも同じ正規化がかかる二重防御)
       const workId = m[1].toLowerCase();
-      if (rows.has(workId)) continue;
+      if (seen.has(workId)) continue;
+      seen.add(workId);
 
       // 商品リンクを含むアイテムコンテナ (画像を含む階層まで遡る)
       let container = a;
@@ -79,7 +144,7 @@
         /* そのまま使う */
       }
 
-      rows.set(workId, {
+      out.push({
         source: SOURCE,
         work_id: workId,
         title,
@@ -90,65 +155,129 @@
         detail_url: detail,
       });
     }
+    return out;
   }
 
-  // 「全X件」の総件数表示を読む (取れなければ null)
-  function readTotal(doc) {
-    const text = (doc.body && doc.body.textContent) || "";
-    const m = text.match(/全\s*([\d,]+)\s*件/);
-    return m ? parseInt(m[1].replace(/,/g, ""), 10) : null;
-  }
+  let advancing = false;
 
-  // 次ページの URL を組み立てる。ページネーション UI は href を持たない
-  // JS 駆動のため、現在の URL の page パラメータを付け替える
-  // (page 以外のクエリパラメータは保持する)。
-  function buildPageUrl(baseUrl, pageNum) {
-    const u = new URL(baseUrl);
-    u.searchParams.set("page", String(pageNum));
-    return u.href;
-  }
-
-  async function collect() {
-    C.checkStopConditions(document, location.href);
-    const rows = new Map();
-    const total = readTotal(document);
-    const expectedPages = total ? Math.ceil(total / PAGE_SIZE) : null;
-    // 想定ページ数 + 余裕分で打ち切る (総件数不明時は絶対上限のみ)
-    const pageCap = expectedPages ? Math.min(expectedPages + 5, 200) : 200;
-
-    let noGrowth = 0;
-    for (let page = 1; page <= pageCap; page += 1) {
-      C.checkCancelled();
-      const doc =
-        page === 1 ? document : await C.fetchPage(buildPageUrl(location.href, page));
-      const before = rows.size;
-      extractPage(doc, rows);
-      noGrowth = rows.size === before ? noGrowth + 1 : 0;
-      const totalText = total ? " / 全" + total + "件" : "";
-      C.reportProgress(SOURCE, page + "ページ目を取得… 累計 " + rows.size + "件" + totalText, rows.size);
-
-      // 総件数に到達したら終了
-      if (total && rows.size >= total) break;
-      // 新規が増えないページが2回続いたら打ち切る。想定最終ページ以降の
-      // 空ページでもこの条件で止まる。総件数不明時はこれが主たる終了条件で、
-      // 総件数既知で想定より早く増えなくなった場合は構造変化とみなす。
-      if (page > 1 && noGrowth >= 2) break;
-      if (page < pageCap) await C.pace(600);
+  async function advance() {
+    if (advancing) return;
+    advancing = true;
+    const job = await loadJob();
+    if (!job) {
+      advancing = false;
+      return;
     }
+    // 再開は、ワーカーの登録簿でジョブが有効な場合だけ (ページ側から
+    // 仕込まれた状態では決して再開しない)
+    if (!(await C.checkJob(SOURCE, job.jobId))) {
+      await saveJob(null);
+      advancing = false;
+      return;
+    }
+    C.state.jobId = job.jobId;
+    C.createOverlay("統合蔵書コレクター: FANZAブックス");
+    try {
+      C.checkStopConditions(document, location.href);
+      const currentPage = B.parsePageParam(location.href);
+      const targetPage = job.nextPage || 1;
+      if (currentPage !== targetPage) {
+        // 処理すべきページと現在地がずれている (開始直後の遷移競合や
+        // 手動のページ移動) 場合は、処理すべきページへ遷移し直す。
+        // 続きは遷移先でスクリプトが再実行されて行う。
+        C.updateOverlay("本棚 " + targetPage + "ページ目へ移動します…");
+        await C.pace(500);
+        location.href = B.buildPageUrl(location.href, targetPage);
+        return;
+      }
+      C.updateOverlay("本棚 " + currentPage + "ページ目を描画待ち…");
+      await waitForRender();
+      const rows = job.rows || {};
+      const before = Object.keys(rows).length;
+      const added = B.mergeRows(rows, extractPage(document));
+      job.rows = rows;
+      const total = B.parseTotal(
+        (document.body && document.body.textContent) || ""
+      );
+      if (total != null) job.total = total;
+      const count = before + added;
+      const noGrowth = added === 0 ? (job.noGrowth || 0) + 1 : 0;
+      job.noGrowth = noGrowth;
+      const totalText = job.total ? " / 全" + job.total + "件" : "";
+      C.reportProgress(
+        SOURCE,
+        currentPage + "ページ目を取得… 累計 " + count + "件" + totalText,
+        count
+      );
+      const decision = B.decideAfterPage({
+        count,
+        total: job.total != null ? job.total : null,
+        currentPage,
+        noGrowth,
+      });
+      if (decision.done) return finish(job);
+      job.nextPage = decision.nextPage;
+      await saveJob(job);
+      await C.pace(600);
+      location.href = B.buildPageUrl(location.href, decision.nextPage);
+    } catch (e) {
+      await saveJob(null);
+      advancing = false;
+      let summary;
+      if (e instanceof C.CancelError) {
+        summary = "キャンセルされました。CSV はダウンロードしていません。";
+      } else if (e instanceof C.StopError) {
+        summary = "停止条件に遭遇したため中止しました: " + e.reason;
+      } else {
+        summary = "エラーで中止しました: " + (e && e.message ? e.message : String(e));
+      }
+      C.finishOverlay(summary, true);
+      C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
+    }
+  }
 
-    const list = Array.from(rows.values());
+  async function finish(job) {
+    // 保存済みオブジェクトをそのまま転送せず、正規の列だけに作り直す
+    const list = C.rebuildRows(Object.values(job.rows || {}), SOURCE);
+    await saveJob(null);
+    advancing = false;
     if (list.length === 0) {
-      throw new C.StopError("作品が1件も取れませんでした。ページ構造が変わっている可能性があります。");
+      const summary = "作品が1件も取れませんでした。ページ構造が変わっている可能性があります。";
+      C.finishOverlay(summary, true);
+      C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
+      return;
     }
     C.downloadCsv(SOURCE, list);
     const imp = await C.importRows(list);
-    const totalText = total ? " (総件数表示: " + total + "件)" : "";
-    return (
+    const totalText = job.total ? " (総件数表示: " + job.total + "件)" : "";
+    const summary =
       "完了: FANZAブックス " + list.length + "件を CSV に保存しました" + totalText +
       "。件数が総件数表示と一致するか確認してください。購入日は一覧に無いため空欄です。" +
-      C.importSummary(imp)
-    );
+      C.importSummary(imp);
+    C.finishOverlay(summary, false);
+    C.saveResult({ source: SOURCE, ok: true, summary, finishedAt: new Date().toLocaleString("ja-JP") });
   }
 
-  C.listenForStart(SOURCE, "FANZAブックス", collect);
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== "LC_START" || msg.source !== SOURCE) return;
+    // ワーカー発行のジョブ ID を伴わない開始は受け付けない
+    if (!msg.jobId || typeof msg.jobId !== "string") return;
+    (async () => {
+      const existing = await loadJob();
+      if (existing && existing.jobId === msg.jobId) return; // 実行中 (再送)
+      C.state.jobId = msg.jobId;
+      await saveJob({ jobId: msg.jobId, nextPage: 1, rows: {} });
+      advance();
+    })();
+  });
+
+  // ページ遷移で再読み込みされた場合、ジョブがあれば継続する
+  (async () => {
+    if (!(await loadJob())) return;
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => advance());
+    } else {
+      advance();
+    }
+  })();
 })();
