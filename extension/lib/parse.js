@@ -20,7 +20,11 @@
  *   ジャンルは genres の genre_name 群 (custom_genres は混入物なので使わない)。
  *   メーカー (creator) は work.maker.maker_name を第一とし、取れない
  *   場合は情報表のラベル (サークル名 / ブランド / メーカー / 社名) から拾う。
+ *   タイトル (title) は work.work_name を第一とし、取れない場合は
+ *   見出し要素 (h1.headline__title) から取る。
  *   page_count は構造化されていないため対象外。
+ * - 同人のタイトル (title) は見出し (h1.productTitle__txt) から取る
+ *   (<title> はサークル名とサイト名が付き、og:title は切られるため)。
  *
  * 項目が欠けていても例外にせず、取れた項目だけを返す。全項目が空の場合のみ
  * FetchError、販売停止等のページは NotFoundError を投げる。
@@ -218,8 +222,28 @@
     return requireAny(result, "DMM");
   }
 
+  /*
+   * 同人の作品タイトルは見出し (h1.productTitle__txt) が素のタイトル
+   * そのものであるため、そこから取る。<title> は末尾に
+   * 「(サークル名)｜FANZA同人」が付き、og:title は長いタイトルが
+   * 「...」で切られるため使わない (フィクスチャ doujin_d_818978 で確認)。
+   * クラスが変わった場合に備え、最初の h1 へのフォールバックも置く。
+   */
+  function doujinHeadingTitle(html) {
+    const m =
+      /<h1[^>]*class="[^"]*productTitle__txt[^"]*"[^>]*>([\s\S]{0,2000}?)<\/h1>/.exec(html) ||
+      /<h1[^>]*>([\s\S]{0,2000}?)<\/h1>/.exec(html);
+    if (!m) return null;
+    return textOf(m[1]) || null;
+  }
+
   function parseDoujin(html) {
-    return parseDmm(html);
+    const result = parseDmm(html);
+    // タイトルは作品ページの見出しが正 (マイライブラリ一覧のテキスト
+    // にはサークル名が混入するため、詳細収集で上書きする)
+    const title = doujinHeadingTitle(html);
+    if (title) result.title = title;
+    return result;
   }
 
   function parseBooks(html) {
@@ -492,6 +516,19 @@
         String(d.getUTCDate()).padStart(2, "0");
     } else if (typeof rawDate === "string") {
       result.release_date = dateValue(rawDate);
+    }
+    // タイトルは SSR ペイロードの work.work_name が正 (Play 一覧の
+    // テキストにはサークル名と種別が混入するため、詳細収集で上書き
+    // する)。取れない場合は見出し要素 (h1.headline__title) から取る
+    // (フィクスチャ dlsite_RJ316880 でどちらも素のタイトルを確認)
+    if (typeof work.work_name === "string" && work.work_name.trim()) {
+      result.title = work.work_name.trim();
+    } else {
+      const hm = /<h1[^>]*class="[^"]*headline__title[^"]*"[^>]*>([\s\S]{0,2000}?)<\/h1>/.exec(html);
+      if (hm) {
+        const headline = textOf(hm[1]);
+        if (headline) result.title = headline;
+      }
     }
     const title = work.title;
     if (title && typeof title === "object" && !Array.isArray(title)) {

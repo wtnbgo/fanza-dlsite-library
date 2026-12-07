@@ -28,6 +28,83 @@ assert.equal(D.cleanTitleText("冒険者街の日常 [ボイス]"), "冒険者�
 assert.equal(D.cleanTitleText("冒険者街の日常（音楽）"), "冒険者街の日常");
 });
 
+test("cleanTitleText: 先頭のサークル名セグメントを取り除く", () => {
+  assert.equal(
+    D.cleanTitleText("かみか堂 セックススマートフォン", "かみか堂"),
+    "セックススマートフォン"
+  );
+  // サークル名自体が空白を含む場合もトークン列として判定する
+  assert.equal(
+    D.cleanTitleText("Circle Name 作品タイトル", "Circle Name"),
+    "作品タイトル"
+  );
+  // スラッシュ区切り (前後の空白なし)
+  assert.equal(D.cleanTitleText("かみか堂/作品タイトル", "かみか堂"), "作品タイトル");
+  // 括弧セグメント
+  assert.equal(D.cleanTitleText("[かみか堂] 作品タイトル", "かみか堂"), "作品タイトル");
+  assert.equal(
+    D.cleanTitleText("【かみか堂】作品タイトル", "かみか堂"),
+    "作品タイトル"
+  );
+});
+
+test("cleanTitleText: 末尾のサークル名セグメントを取り除く", () => {
+  assert.equal(
+    D.cleanTitleText("セックススマートフォン かみか堂", "かみか堂"),
+    "セックススマートフォン"
+  );
+  assert.equal(D.cleanTitleText("作品タイトル/かみか堂", "かみか堂"), "作品タイトル");
+  assert.equal(D.cleanTitleText("作品タイトル （かみか堂）", "かみか堂"), "作品タイトル");
+});
+
+test("cleanTitleText: サークル名と種別ラベルが両方付いた場合も取り除く", () => {
+  // 先頭サークル名 + 末尾種別
+  assert.equal(
+    D.cleanTitleText("かみか堂 セックススマートフォン ゲーム", "かみか堂"),
+    "セックススマートフォン"
+  );
+  // 末尾に サークル名 → 種別 の順で並んだ場合も両方落とす
+  assert.equal(
+    D.cleanTitleText("セックススマートフォン かみか堂 ゲーム", "かみか堂"),
+    "セックススマートフォン"
+  );
+  // 種別が括弧セグメントの場合
+  assert.equal(
+    D.cleanTitleText("かみか堂 セックススマートフォン [ゲーム]", "かみか堂"),
+    "セックススマートフォン"
+  );
+});
+
+test("cleanTitleText: 区切りなく続くサークル名はタイトル本文として保持する", () => {
+  // creator がタイトルの一部として地続きになっている場合は変更しない
+  assert.equal(D.cleanTitleText("ひやしまくらんち", "ひやしまくら"), "ひやしまくらんち");
+  assert.equal(
+    D.cleanTitleText("かみか堂の日常", "かみか堂"),
+    "かみか堂の日常"
+  );
+  // creator 単独だけの文字列はタイトルそのものとして保持する
+  assert.equal(D.cleanTitleText("かみか堂", "かみか堂"), "かみか堂");
+  // creator が空なら種別ラベルの整形だけが効く (従来動作)
+  assert.equal(D.cleanTitleText("作品タイトル ゲーム", ""), "作品タイトル");
+  assert.equal(D.cleanTitleText("作品タイトル ゲーム", null), "作品タイトル");
+});
+
+test("stripCreatorSegment: 同人向けにもそのまま使える (種別ラベルは落とさない)", () => {
+  assert.equal(
+    D.stripCreatorSegment("ひやしまくら どうやら僕は", "ひやしまくら"),
+    "どうやら僕は"
+  );
+  assert.equal(
+    D.stripCreatorSegment("どうやら僕は ひやしまくら", "ひやしまくら"),
+    "どうやら僕は"
+  );
+  // 種別らしい語が末尾にあっても、creator でなければ落とさない
+  assert.equal(
+    D.stripCreatorSegment("どうやら僕は コミック", "ひやしまくら"),
+    "どうやら僕は コミック"
+  );
+});
+
 test("cleanTitleText: ラベルでないタイトルは変更しない", () => {
 // 区切りなく続く語はタイトル本文
 assert.equal(D.cleanTitleText("学園ゲーム"), "学園ゲーム");

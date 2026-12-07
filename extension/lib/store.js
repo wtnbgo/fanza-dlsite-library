@@ -1178,6 +1178,17 @@
       if (rec.source === "dlsite" && parsed.creator) {
         rec.creator = String(parsed.creator);
       }
+      // タイトルは DLsite / FANZA同人 のみ、作品ページのものを正として
+      // 上書きする (一覧カードのテキストにはサークル名や種別が混入
+      // するため。2026-12-07 の事故対応。ブックス・Komiflo は対象外で、
+      // 一覧由来のタイトルをそのまま保持する)
+      if (
+        (rec.source === "dlsite" || rec.source === "fanza_doujin") &&
+        parsed.title
+      ) {
+        const t = String(parsed.title).trim();
+        if (t && t !== rec.title) rec.title = t;
+      }
       // 出版社・レーベルは基本情報フィールドとして適用する
       if (parsed.publisher) rec.publisher = String(parsed.publisher);
       if (parsed.label) rec.label = String(parsed.label);

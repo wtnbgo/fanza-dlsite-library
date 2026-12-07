@@ -130,18 +130,8 @@
       const container = singleWorkContainer(a);
       const img = container.querySelector ? container.querySelector("img") : null;
 
-      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
-      // 最後にリンクテキスト。テキスト由来のものは末尾に種別ラベルが
-      // 独立セグメントで混入することがあるため、lib/dlsite.js の
-      // cleanTitleText で整形する (alt はそのまま使う)
-      const cleanTitle = (window.__lcDlsite && window.__lcDlsite.cleanTitleText) ||
-        ((s) => String(s || "").trim());
-      let title = "";
-      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
-      if (!title) title = cleanTitle(a.getAttribute("title") || "");
-      if (!title) title = cleanTitle(a.textContent || "");
-
       // サークル名: circle/maker 系要素・リンクを優先し、無ければ行テキストから拾う
+      // (タイトル整形で混入セグメントの判定に使うため、タイトルより先に取る)
       let creator = "";
       const circleEl = container.querySelector
         ? container.querySelector('[class*="circle"], [class*="maker"]')
@@ -156,6 +146,18 @@
           }
         }
       }
+
+      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
+      // 最後にリンクテキスト。テキスト由来のものは、末尾の種別ラベルと
+      // このカード自身のサークル名が独立セグメントで混入することが
+      // あるため、lib/dlsite.js の cleanTitleText で整形する
+      // (alt はそのまま使う)
+      const cleanTitle = (window.__lcDlsite && window.__lcDlsite.cleanTitleText) ||
+        ((s) => String(s || "").trim());
+      let title = "";
+      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
+      if (!title) title = cleanTitle(a.getAttribute("title") || "", creator);
+      if (!title) title = cleanTitle(a.textContent || "", creator);
 
       // 購入日: 行内にあればそれを、無ければ前の日付見出しから
       let purchaseDate = C.normaliseDate(container.textContent);

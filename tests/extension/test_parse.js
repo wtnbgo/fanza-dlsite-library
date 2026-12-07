@@ -31,6 +31,11 @@ test("doujin d_818978", (t) => {
   const html = loadFixture("doujin_d_818978.html", t);
   if (html === null) return;
   const result = P.parseDoujin(html);
+  // タイトルは見出し (h1.productTitle__txt) の素のタイトル
+  assert.equal(
+    result.title,
+    "どうやら僕は「性欲があることが異常すぎて死ぬほど心配される世界線」にやってきたらしい"
+  );
   assert.equal(result.release_date, "2026-09-28");
   assert.equal(result.page_count, 87);
   assert.equal(result.series, null); // シリーズ名の項目が無い作品
@@ -203,6 +208,8 @@ test("dlsite RJ316880", (t) => {
   const result = P.parseDlsite(html);
   assert.equal(result.release_date, "2021-02-13");
   assert.equal(result.series, "セックススマートフォン");
+  // タイトルは SSR ペイロードの work.work_name が正 (素のタイトル)
+  assert.equal(result.title, "セックススマートフォン～ハーレム学園総集編～");
   // メーカーは SSR ペイロードの work.maker.maker_name が正
   assert.equal(result.creator, "かみか堂");
   assert.equal(result.page_count, null); // DLsite では収集対象外
@@ -300,6 +307,64 @@ test("DLsite パーサ: creator のフォールバックは情報表のラベル
   // どちらも無ければ creator は付かない
   const bare = parseLib.parseBySource("dlsite", base);
   assert.ok(!("creator" in bare));
+});
+
+test("DLsite パーサ: title はペイロードの work.work_name から取る", () => {
+  const payload = [
+    { product_id: 1, release_date: 2, work_name: 3 },
+    "RJ123456",
+    "2020-01-01",
+    "ペイロードのタイトル",
+  ];
+  const result = parseLib.parseBySource("dlsite", dlsiteHtml(JSON.stringify(payload)));
+  assert.equal(result.title, "ペイロードのタイトル");
+});
+
+test("DLsite パーサ: work_name が無ければ見出し (h1.headline__title) から title を取る", () => {
+  const payload = [{ product_id: 1, release_date: 2 }, "RJ123456", "2020-01-01"];
+  const base = dlsiteHtml(JSON.stringify(payload));
+  const withHeadline = base.replace(
+    "</body>",
+    '<h1 class="headline__title">見出しのタイトル</h1></body>'
+  );
+  assert.equal(parseLib.parseBySource("dlsite", withHeadline).title, "見出しのタイトル");
+  // どちらも無ければ title は付かない
+  const bare = parseLib.parseBySource("dlsite", base);
+  assert.ok(!("title" in bare));
+});
+
+test("doujin: title は見出し (h1.productTitle__txt) から取り、<title> の接尾辞は含めない", () => {
+  const html =
+    "<html><head><title>作品タイトル(テストサークル)｜FANZA同人</title></head><body>" +
+    '<h1 class="productTitle__txt">\n  作品タイトル\n</h1>' +
+    "<dl>" +
+    "<dt>ページ数</dt><dd>87ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2026/09/28 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseDoujin(html);
+  assert.equal(result.title, "作品タイトル");
+});
+
+test("doujin: 見出しが無ければ title は含まれない", () => {
+  const html =
+    "<html><body><dl>" +
+    "<dt>ページ数</dt><dd>87ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2026/09/28 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseDoujin(html);
+  assert.ok(!("title" in result));
+});
+
+test("books: 見出しがあっても title は返さない", () => {
+  const html =
+    "<html><body>" +
+    '<h1 class="productTitle__txt">作品タイトル</h1>' +
+    "<dl>" +
+    "<dt>ページ数</dt><dd>10ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2025/01/01 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseBooks(html);
+  assert.ok(!("title" in result));
 });
 
 test("DLsite パーサ: 入れ子が深すぎるペイロードは FetchError", () => {

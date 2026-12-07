@@ -464,6 +464,30 @@ test("applyEnrichResult: DLsite の creator は作品ページのメーカーで
   assert.equal((await store.getWork(okKey)).creator, "既存サークル");
 });
 
+test("applyEnrichResult: DLsite / 同人のタイトルは作品ページのもので上書きし、ブックスは変更しない", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000011", title: "サークル名 作品タイトル ゲーム", creator: "サークル名", category: "game", purchase_date: "" },
+    { source: "fanza_doujin", work_id: "d_000011", title: "作品タイトル サークル名", creator: "サークル名", category: "コミック", purchase_date: "" },
+    { source: "fanza_books", work_id: "b0000000011", title: "ブックス作品", creator: "著者", category: "", purchase_date: "" },
+  ]);
+  // DLsite: 一覧で混入したタイトルは作品ページのタイトルで上書きされる
+  const dlKey = model.workKey("dlsite", "RJ000011");
+  await store.applyEnrichResult(dlKey, { title: "作品タイトル", release_date: "2020-01-01" });
+  assert.equal((await store.getWork(dlKey)).title, "作品タイトル");
+  // 同人: 同様に上書きされる
+  const djKey = model.workKey("fanza_doujin", "d_000011");
+  await store.applyEnrichResult(djKey, { title: "作品タイトル", release_date: "2020-01-01" });
+  assert.equal((await store.getWork(djKey)).title, "作品タイトル");
+  // ブックス: title が渡されても変更しない
+  const bkKey = model.workKey("fanza_books", "b0000000011");
+  await store.applyEnrichResult(bkKey, { title: "別のタイトル", release_date: "2020-01-01" });
+  assert.equal((await store.getWork(bkKey)).title, "ブックス作品");
+  // title が取れていない結果では既存タイトルを消さない
+  await store.applyEnrichResult(dlKey, { release_date: "2020-01-02" });
+  assert.equal((await store.getWork(dlKey)).title, "作品タイトル");
+});
+
 test("clearSourceData: 対象ソースの作品・本棚所属・試行記録だけを消し、他ソースと本棚と同期履歴は残す", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);

@@ -122,18 +122,8 @@
       const container = singleItemContainer(a);
       const img = container.querySelector ? container.querySelector("img") : null;
 
-      let title = "";
-      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
-      if (!title) title = (a.getAttribute("title") || "").trim();
-      if (!title) {
-        // リンクテキストから形式ラベルやサークル名を除いた残りをタイトルとみなす
-        title = (a.textContent || "").trim();
-      }
-
-      const containerText = container.textContent || "";
-      const format = matchFormat(containerText);
-
       // サークル名: コンテナ内のサークル系リンク、または circle 系要素
+      // (タイトル整形で混入セグメントの判定に使うため、タイトルより先に取る)
       let creator = "";
       const circleEl = container.querySelector
         ? container.querySelector('[class*="circle"], [class*="maker"]')
@@ -148,6 +138,21 @@
           }
         }
       }
+
+      // タイトル: サムネイルの alt を最優先し、次にリンクの title 属性、
+      // 最後にリンクテキスト。テキスト由来のものは、このアイテム自身の
+      // サークル名が独立セグメントで混入することがあるため、
+      // lib/dlsite.js の stripCreatorSegment で除く (alt はそのまま使う。
+      // DLsite の種別ラベル除去は同人には適用しない)
+      const stripCreator = (window.__lcDlsite && window.__lcDlsite.stripCreatorSegment) ||
+        ((s) => String(s || "").trim());
+      let title = "";
+      if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
+      if (!title) title = stripCreator(a.getAttribute("title") || "", creator);
+      if (!title) title = stripCreator(a.textContent || "", creator);
+
+      const containerText = container.textContent || "";
+      const format = matchFormat(containerText);
 
       let cover = "";
       if (img) {
