@@ -305,7 +305,7 @@ test("詳細収集キュー: 収集済みブックスでも期待項目が欠け
     "b0000000002",
   ]);
 
-  // A: 期待項目 (購入日・カテゴリー・出版社・レーベル) が無いまま
+  // A: 期待項目 (購入日・カテゴリー・出版社) が無いまま
   // 収集が成功しても、再対象のままになり、試行として数えられる
   // (成功扱いで試行回数が消えない)
   const aKey = model.workKey("fanza_books", "b0000000001");
@@ -358,7 +358,7 @@ test("詳細収集キュー: 収集済みブックスでも期待項目が欠け
   assert.equal((await store.getWork(dKey)).category, "アダルトマンガ単行本");
   assert.deepEqual(await pendingIds(), ["b0000000002"]);
 
-  // B: 購入日・カテゴリーがあっても出版社・レーベルが欠ければ再対象で、
+  // B: 購入日・カテゴリーがあっても出版社が欠ければ再対象で、
   // 埋まれば対象外になる
   const bKey = model.workKey("fanza_books", "b0000000002");
   await store.applyEnrichResult(bKey, { release_date: "2025-11-14" });
@@ -476,6 +476,67 @@ test("詳細収集の失敗情報: 理由の記録・絞り込み・統計", asy
   assert.equal(fg.gave_up, true);
   assert.equal(fg.last_reason, "販売停止のため詳細ページが開けませんでした");
   assert.equal((await store.listWorks({ enriched: "failed" })).total, 1);
+});
+
+test("詳細収集: ブックスのレーベルは任意で、レーベルのみの未充足記録は解消済み扱い", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_books", work_id: "b0000000011", title: "レーベル無しの本", creator: "", category: "", purchase_date: "", added_at: "2026-07-01T00:00:00+0900" },
+    { source: "fanza_books", work_id: "b0000000012", title: "出版社も無い本", creator: "", category: "", purchase_date: "", added_at: "2026-07-02T00:00:00+0900" },
+  ]);
+  const labelKey = model.workKey("fanza_books", "b0000000011");
+  const pubKey = model.workKey("fanza_books", "b0000000012");
+
+  // 購入日・カテゴリー・出版社が揃えば、レーベルが無くても完了し、
+  // 収集対象にも入らない
+  await store.applyEnrichResult(labelKey, {
+    purchase_date: "2026-12-01",
+    category: "アダルトマンガ単行本",
+    publisher: "出版社L",
+  });
+  assert.deepEqual(store.missingDetailFields(await store.getWork(labelKey)), []);
+  assert.equal(await store.enrichFailureFor(labelKey), null);
+  assert.deepEqual(
+    (await store.listPendingDetails(500)).map((p) => p.work_id),
+    ["b0000000012"]
+  );
+
+  // 旧バージョンで付いた「レーベルだけが欠けた」未充足記録は、
+  // 現在の期待項目が揃っているため解消済みとして扱われる
+  // (一覧の印・統計・作品詳細のいずれにも失敗として出ない)
+  await store.recordEnrichFailure(labelKey, false, "期待項目が未充足: レーベル");
+  assert.equal(await store.enrichFailureFor(labelKey), null);
+  assert.equal((await store.listWorks({ enriched: "failed" })).total, 0);
+  const row = (await store.listWorks({})).works.find(
+    (w) => w.work_id === "b0000000011"
+  );
+  assert.equal(row.enrich_failed, false);
+  assert.equal(row.enrich_failure, null);
+  assert.equal((await store.stats()).enrich_failed, 0);
+
+  // 同じ作品でもページ側エラーの理由の記録は失敗として残る
+  await store.recordEnrichFailure(
+    labelKey,
+    false,
+    "サイトのエラーページに移動しました"
+  );
+  const pageErr = await store.enrichFailureFor(labelKey);
+  assert.ok(pageErr);
+  assert.equal(pageErr.last_reason, "サイトのエラーページに移動しました");
+  assert.equal((await store.listWorks({ enriched: "failed" })).total, 1);
+  assert.equal((await store.stats()).enrich_failed, 1);
+
+  // 出版社がまだ欠けている本の未充足記録は失敗のまま
+  await store.applyEnrichResult(pubKey, {
+    purchase_date: "2026-12-02",
+    category: "アダルトマンガ単行本",
+  });
+  const pubFailure = await store.enrichFailureFor(pubKey);
+  assert.ok(pubFailure);
+  assert.match(pubFailure.last_reason, /期待項目が未充足/);
+  assert.match(pubFailure.last_reason, /出版社/);
+  assert.equal((await store.listWorks({ enriched: "failed" })).total, 2);
+  assert.equal((await store.stats()).enrich_failed, 2);
 });
 
 test("listPendingDetails: DLsite BJ は URL が組み立てられず null で返る", async () => {

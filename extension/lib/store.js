@@ -691,7 +691,9 @@
       // しなかった作品。export 用の形には含めない一時的な付加情報
       const failures = await enrichFailureMap();
       for (const w of works) {
-        const failure = failures.get(w.key) || null;
+        let failure = failures.get(w.key) || null;
+        // 未充足の理由でも現在の期待項目が揃っている記録は解消済み
+        if (failure && isEnrichFailureResolved(w, failure)) failure = null;
         w.enrich_failed = !!failure;
         w.enrich_failure = failure;
       }
@@ -745,13 +747,27 @@
         if (w.enriched_at) enriched += 1;
       }
       // 収集失敗 = 試行記録が残っている作品数 (成功で消えるため、
-      // 残っているのは直近の収集が完了しなかった作品だけ)
+      // 残っているのは直近の収集が完了しなかった作品だけ)。
+      // ただし未充足の理由で現在の期待項目が揃っている記録は
+      // 解消済みとして数えない (一覧・詳細表示と同じ定義)
       const attempts = await backend.getAll("enrich_attempts");
+      const workByKey = new Map(works.map((w) => [w.key, w]));
+      let enrichFailed = 0;
+      for (const row of attempts) {
+        if (
+          !isEnrichFailureResolved(
+            workByKey.get(row.work_key),
+            normaliseAttemptRow(row)
+          )
+        ) {
+          enrichFailed += 1;
+        }
+      }
       return {
         total: works.length,
         per_source: perSource,
         enriched,
-        enrich_failed: attempts.length,
+        enrich_failed: enrichFailed,
       };
     }
 
@@ -1115,13 +1131,14 @@
     /*
      * ソースごとに「詳細ページで取れるはずの基本項目」のうち、欠けて
      * いれば収集済みでも再訪問の対象にする項目。
-     * - ブックス: 購入日・カテゴリー・出版社・レーベルは詳細ページで
-     *   しか取れない (目録では空)
+     * - ブックス: 購入日・カテゴリー・出版社は詳細ページでしか
+     *   取れない (目録では空)。レーベルは未定義の本が結構あるため
+     *   必須扱いにしない (取れた場合だけ基本情報として取り込む)
      * - Komiflo: 出版社・レーベルは作品ページでしか取れない
      * 同人・DLsite は対象項目なし (enriched_at が付けば完了)。
      */
     const DETAIL_EXPECTED_FIELDS = {
-      fanza_books: ["purchase_date", "category", "publisher", "label"],
+      fanza_books: ["purchase_date", "category", "publisher"],
       komiflo: ["publisher", "label"],
     };
 
@@ -1136,6 +1153,27 @@
     function missingDetailFields(work) {
       const fields = DETAIL_EXPECTED_FIELDS[work.source] || [];
       return fields.filter((f) => !work[f]);
+    }
+
+    // 未充足の失敗理由の接頭辞 (applyEnrichResult が付ける文言)
+    const MISSING_FIELDS_REASON_PREFIX = "期待項目が未充足: ";
+
+    /*
+     * 失敗記録が「期待項目の未充足」で、現在の作品が期待項目を
+     * 全て満たしている場合は解消済みとみなす。期待項目の定義が
+     * 変わって必須でなくなった項目 (例: ブックスのレーベル) だけが
+     * 欠けていた記録は、作品がもう再収集の対象にならないため、
+     * そのままでは「収集失敗」に残り続けてしまう。これは記録を
+     * 消す修復ではなく、失敗として数えるかどうかの定義として
+     * 一覧・統計・詳細表示の全てに同じ規則を適用する。ページ側の
+     * エラー等の理由の記録は、期待項目が揃っていても失敗のまま。
+     * 期待項目がまだ欠けている作品の未充足記録も失敗のまま。
+     */
+    function isEnrichFailureResolved(work, failure) {
+      if (!work || !failure) return false;
+      const reason = String(failure.last_reason || "");
+      if (!reason.startsWith(MISSING_FIELDS_REASON_PREFIX)) return false;
+      return missingDetailFields(work).length === 0;
     }
 
     // 詳細収集の対象かどうか。gaveUp した作品 (試行上限) は対象外。
@@ -1190,9 +1228,16 @@
       };
     }
 
-    // 作品1件の詳細収集の失敗情報。失敗記録が無ければ null
+    // 作品1件の詳細収集の失敗情報。失敗記録が無い、または未充足の
+    // 理由で現在の期待項目が揃っていて解消済みの場合は null
     async function enrichFailureFor(workKey) {
-      return normaliseAttemptRow(await backend.get("enrich_attempts", workKey));
+      const failure = normaliseAttemptRow(
+        await backend.get("enrich_attempts", workKey)
+      );
+      if (!failure) return null;
+      const work = await backend.get("works", workKey);
+      if (isEnrichFailureResolved(work, failure)) return null;
+      return failure;
     }
 
     // 全作品分の失敗情報 (work_key → 公開形)。一覧の「収集失敗」
@@ -1287,7 +1332,7 @@
         await recordEnrichFailure(
           workKey,
           false,
-          "期待項目が未充足: " + labels.join("、")
+          MISSING_FIELDS_REASON_PREFIX + labels.join("、")
         );
       } else {
         await backend.delete("enrich_attempts", workKey);
@@ -1335,7 +1380,7 @@
     /*
      * 詳細収集ジョブの対象一覧 (全ソース共通)。
      * 未収集の作品に加え、収集済みでもソース別の期待項目
-     * (ブックスの購入日・カテゴリー・出版社・レーベル、Komiflo の
+     * (ブックスの購入日・カテゴリー・出版社、Komiflo の
      * 出版社・レーベル) が欠けている作品も対象にする (新項目の追加
      * 時に既存の収集済み作品へ行き渡らせるため)。試行上限に達した
      * 作品は対象から外す。順序は実効日 (購入日 ?? 取り込み日) の
