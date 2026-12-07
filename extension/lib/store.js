@@ -441,60 +441,6 @@
       return { scanned: works.length, updated };
     }
 
-    /*
-     * ブックスの著者欄の誤記録修復 (一回きり・冪等)。
-     * 本棚カードでは、販売終了の作品は著者の位置に「販売終了」の状態
-     * 表示が出て、未購入の続刊がある作品は「未購入続刊あり」の状態
-     * 表示が出て、著者表示が無い作品は "----" のプレースホルダが出る。
-     * 旧コレクターはいずれも著者として記録してしまったため、著者が
-     * ちょうどこれらの文言のブックス行は著者を空欄に戻す。空欄に
-     * なった作品は、詳細収集で商品ページの「作家」から後から埋め
-     * られる。実在の著者名には触らない。
-     * 戻り値: { scanned, updated }
-     */
-    const BOOKS_BAD_CREATORS = ["販売終了", "未購入続刊あり", "----"];
-
-    async function repairBooksCreatorPlaceholders() {
-      const works = await allWorks();
-      let updated = 0;
-      for (const w of works) {
-        if (w.source !== "fanza_books") continue;
-        if (BOOKS_BAD_CREATORS.includes(w.creator)) {
-          await backend.put("works", { ...w, creator: "" });
-          updated += 1;
-        }
-      }
-      return { scanned: works.length, updated };
-    }
-
-    /*
-     * DLsite のサークル名伝播の修復 (一回きり・冪等)。
-     * Play のゲームカテゴリ収集でカード境界の判定を誤り、共有
-     * コンテナの最初の作品のサークル名「ろたたた!」が他のゲーム
-     * 作品にも記録された (2026-12-07 の事故)。「ろたたた!」は
-     * RJ01702695 の正規のサークル名 (検証済み目録で確認) なので
-     * その作品だけは残し、他の DLsite 行でサークル名がちょうど
-     * この文言のものは空欄に戻す。空欄になった作品は、詳細収集で
-     * 作品ページのメーカー情報から正しい値に上書きされる。
-     * 戻り値: { scanned, updated }
-     */
-    const DLSITE_PROPAGATED_CREATOR = "ろたたた!";
-    const DLSITE_PROPAGATED_CREATOR_OWNER = "RJ01702695";
-
-    async function repairDlsiteCreatorPropagation() {
-      const works = await allWorks();
-      let updated = 0;
-      for (const w of works) {
-        if (w.source !== "dlsite") continue;
-        if (w.work_id === DLSITE_PROPAGATED_CREATOR_OWNER) continue;
-        if (w.creator === DLSITE_PROPAGATED_CREATOR) {
-          await backend.put("works", { ...w, creator: "" });
-          updated += 1;
-        }
-      }
-      return { scanned: works.length, updated };
-    }
-
     async function restoreShelves(shelves) {
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
@@ -519,6 +465,107 @@
         }
         if (keys.length) await addWorksToShelf(shelfId, keys);
       }
+    }
+
+    /*
+     * ライブラリの全データを削除する (完全リセット)。
+     * 作品・本棚・本棚所属・同期履歴・詳細収集の試行記録を全て消し、
+     * 蔵書を空の状態に戻す。コレクターの抽出ミスで誤ったデータが
+     * 広く入ってしまった場合の復旧は、個別の修復パスを足すのでは
+     * なく、コレクターを直してからこのリセットで空にして取り直す
+     * のが原則 (COLLECTOR_GUIDE.md の復旧方針を参照)。
+     * 戻り値: { counts: { ストア名: 削除件数 }, total }
+     */
+    const CLEARABLE_STORES = [
+      "works",
+      "shelves",
+      "shelf_works",
+      "sync_runs",
+      "enrich_attempts",
+    ];
+
+    function clearKeyOf(storeName, row) {
+      switch (storeName) {
+        case "works":
+          return row.key;
+        case "shelves":
+        case "sync_runs":
+          return row.id;
+        case "shelf_works":
+          return [row.shelf_id, row.work_key];
+        case "enrich_attempts":
+          return row.work_key;
+        default:
+          return null;
+      }
+    }
+
+    async function clearAllData() {
+      const counts = {};
+      const apply = async (tx) => {
+        for (const name of CLEARABLE_STORES) {
+          const rows = await tx.getAll(name);
+          counts[name] = 0;
+          for (const row of rows) {
+            const key = clearKeyOf(name, row);
+            if (key === null || key === undefined) continue;
+            await tx.delete(name, key);
+            counts[name] += 1;
+          }
+        }
+      };
+      if (typeof backend.transact === "function") {
+        await backend.transact(CLEARABLE_STORES, apply);
+      } else {
+        await apply(backend);
+      }
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      return { counts, total };
+    }
+
+    /*
+     * 1ソース分のデータを削除する。
+     * そのソースの作品と、その作品の本棚所属・詳細収集の試行記録を
+     * 消す。本棚そのもの・他ソースの作品・同期履歴 (履歴として残す)
+     * には触らない。誤ったデータが1ソースに限られる場合の復旧用で、
+     * 全削除 (clearAllData) と対になる。
+     * 戻り値: { source, counts: { works, shelf_works, enrich_attempts }, total }
+     */
+    async function clearSourceData(source) {
+      const src = String(source || "");
+      if (!model.SOURCES.includes(src)) {
+        throw new Error("未知のソースです: " + src);
+      }
+      const counts = { works: 0, shelf_works: 0, enrich_attempts: 0 };
+      const apply = async (tx) => {
+        const works = await tx.getAll("works");
+        const keys = new Set();
+        for (const w of works) {
+          if (w.source === src) keys.add(w.key);
+        }
+        const shelfRows = await tx.getAll("shelf_works");
+        for (const r of shelfRows) {
+          if (!keys.has(r.work_key)) continue;
+          await tx.delete("shelf_works", [r.shelf_id, r.work_key]);
+          counts.shelf_works += 1;
+        }
+        for (const key of keys) {
+          if (await tx.get("enrich_attempts", key)) {
+            await tx.delete("enrich_attempts", key);
+            counts.enrich_attempts += 1;
+          }
+          await tx.delete("works", key);
+          counts.works += 1;
+        }
+      };
+      const touched = ["works", "shelf_works", "enrich_attempts"];
+      if (typeof backend.transact === "function") {
+        await backend.transact(touched, apply);
+      } else {
+        await apply(backend);
+      }
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      return { source: src, counts, total };
     }
 
     function assertImportSize(text) {
@@ -1273,8 +1320,8 @@
       upgradeCoverUrls,
       repairKomifloEnrichedMarks,
       repairPublisherLabelFields,
-      repairBooksCreatorPlaceholders,
-      repairDlsiteCreatorPropagation,
+      clearAllData,
+      clearSourceData,
       importCsvText,
       importJsonText,
       restoreShelves,

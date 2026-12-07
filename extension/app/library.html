@@ -170,6 +170,22 @@
 
     <h2>同期履歴</h2>
     <div id="sync-runs"></div>
+
+    <h2>データの削除</h2>
+    <p class="note">収集データがおかしいときの復旧用です。コレクターを直してから、
+      問題のあるソースだけを削除して取り直すか、全データを削除して最初から
+      取り直します。削除したデータは元に戻せないため、必要な場合は先に
+      export でバックアップを取ってください。</p>
+    <p>FANZAブックス:
+      <button type="button" class="btn sub" data-clear-source="fanza_books">このソースのデータを削除</button></p>
+    <p>FANZA同人:
+      <button type="button" class="btn sub" data-clear-source="fanza_doujin">このソースのデータを削除</button></p>
+    <p>DLsite:
+      <button type="button" class="btn sub" data-clear-source="dlsite">このソースのデータを削除</button></p>
+    <p>Komiflo:
+      <button type="button" class="btn sub" data-clear-source="komiflo">このソースのデータを削除</button></p>
+    <p>すべて:
+      <button type="button" id="clear-all" class="btn sub">ライブラリの全データを削除</button></p>
   </section>
 
   <!-- ヘルプ -->

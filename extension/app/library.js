@@ -1085,6 +1085,49 @@ function initDataActions() {
       flash("適用に失敗しました: " + e.message, true);
     }
   });
+
+  document.querySelectorAll("[data-clear-source]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const source = btn.getAttribute("data-clear-source");
+      const label = sourceLabel(source);
+      if (
+        !confirm(
+          label + " のデータをすべて削除しますか？\n" +
+            "このソースの作品と、その本棚所属・詳細収集の状態が消えます。" +
+            "本棚そのものと他のソースのデータは残ります。元に戻せません。"
+        )
+      ) {
+        return;
+      }
+      try {
+        const result = await store.clearSourceData(source);
+        flash(label + " のデータを削除しました: 作品 " + result.counts.works + " 件");
+        renderData();
+        refreshHeaderStats();
+      } catch (e) {
+        flash("削除に失敗しました: " + e.message, true);
+      }
+    });
+  });
+
+  $("clear-all").addEventListener("click", async () => {
+    if (
+      !confirm(
+        "ライブラリの全データを削除しますか？\n" +
+          "作品・本棚・同期履歴・詳細収集の状態がすべて消え、元に戻せません。"
+      )
+    ) {
+      return;
+    }
+    try {
+      const result = await store.clearAllData();
+      flash("全データを削除しました: " + result.total + " 件");
+      renderData();
+      refreshHeaderStats();
+    } catch (e) {
+      flash("削除に失敗しました: " + e.message, true);
+    }
+  });
 }
 
 /* ---- 一覧タブの操作 ---- */

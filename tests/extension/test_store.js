@@ -448,53 +448,6 @@ test("applyEnrichResult: ブックスの著者は空欄の場合だけ詳細の�
   assert.equal((await store.getWork(doujinKey)).creator, "");
 });
 
-test("repairBooksCreatorPlaceholders: 販売終了 / 未購入続刊あり / ---- の著者を空欄に戻す (冪等)", async () => {
-  const backend = createMemoryBackend();
-  const store = createStore(backend);
-  const seed = async (source, workId, creator) => {
-    await backend.put("works", {
-      key: model.workKey(source, workId),
-      source,
-      work_id: workId,
-      title: "タイトル " + workId,
-      creator,
-      category: "",
-      purchase_date: null,
-      cover_url: "",
-      detail_url: "",
-      release_date: null,
-      meta_tags: [],
-      extra: {},
-      enriched_at: null,
-      read_status: "未読",
-      note: "",
-      publisher: "",
-      label: "",
-    });
-  };
-  await seed("fanza_books", "b1", "販売終了");
-  await seed("fanza_books", "b2", "----");
-  await seed("fanza_books", "b3", "実在の著者");
-  await seed("fanza_books", "b4", "");
-  await seed("fanza_books", "b5", "未購入続刊あり");
-  // ブックス以外は著者が同じ文言でも対象にしない
-  await seed("fanza_doujin", "d_1", "販売終了");
-  await seed("fanza_doujin", "d_2", "未購入続刊あり");
-
-  const r1 = await store.repairBooksCreatorPlaceholders();
-  assert.equal(r1.updated, 3);
-  assert.equal((await store.getWork(model.workKey("fanza_books", "b1"))).creator, "");
-  assert.equal((await store.getWork(model.workKey("fanza_books", "b2"))).creator, "");
-  assert.equal((await store.getWork(model.workKey("fanza_books", "b5"))).creator, "");
-  assert.equal((await store.getWork(model.workKey("fanza_doujin", "d_2"))).creator, "未購入続刊あり");
-  assert.equal((await store.getWork(model.workKey("fanza_books", "b3"))).creator, "実在の著者");
-  assert.equal((await store.getWork(model.workKey("fanza_doujin", "d_1"))).creator, "販売終了");
-
-  // 冪等: 2回目は変更なし
-  const r2 = await store.repairBooksCreatorPlaceholders();
-  assert.equal(r2.updated, 0);
-});
-
 test("applyEnrichResult: DLsite の creator は作品ページのメーカーで上書きする", async () => {
   const store = newStore();
   await store.importRows([
@@ -511,45 +464,74 @@ test("applyEnrichResult: DLsite の creator は作品ページのメーカーで
   assert.equal((await store.getWork(okKey)).creator, "既存サークル");
 });
 
-test("repairDlsiteCreatorPropagation: ろたたた! は所有者 RJ01702695 以外を空欄に戻す (冪等)", async () => {
+test("clearSourceData: 対象ソースの作品・本棚所属・試行記録だけを消し、他ソースと本棚と同期履歴は残す", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);
-  const seed = async (source, workId, creator) => {
-    await backend.put("works", {
-      key: model.workKey(source, workId),
-      source,
-      work_id: workId,
-      title: "タイトル " + workId,
-      creator,
-      category: "game",
-      purchase_date: null,
-      cover_url: "",
-      detail_url: "",
-      release_date: null,
-      meta_tags: [],
-      extra: {},
-      enriched_at: null,
-      read_status: "未読",
-      note: "",
-      publisher: "",
-      label: "",
-    });
-  };
-  await seed("dlsite", "RJ01702695", "ろたたた!"); // 正規の所有者: 残す
-  await seed("dlsite", "RJ000002", "ろたたた!"); // 伝播した行: 空欄に戻す
-  await seed("dlsite", "RJ000003", "別のサークル"); // 無関係な行: 触らない
-  await seed("fanza_books", "b1", "ろたたた!"); // DLsite 以外: 触らない
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "DL作品1", creator: "サークルA", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "DL作品2", creator: "サークルB", category: "book", purchase_date: "" },
+    { source: "fanza_books", work_id: "b0000000001", title: "ブックス作品", creator: "著者", category: "", purchase_date: "" },
+  ]);
+  const dlKey1 = model.workKey("dlsite", "RJ000001");
+  const dlKey2 = model.workKey("dlsite", "RJ000002");
+  const bkKey = model.workKey("fanza_books", "b0000000001");
+  const shelfId = await store.createShelf("テスト棚", "", [dlKey1, bkKey]);
+  await store.recordEnrichFailure(dlKey1, false);
+  await store.recordEnrichFailure(bkKey, false);
+  const runsBefore = (await backend.getAll("sync_runs")).length;
+  assert.ok(runsBefore > 0);
 
-  const r1 = await store.repairDlsiteCreatorPropagation();
-  assert.equal(r1.updated, 1);
-  assert.equal((await store.getWork(model.workKey("dlsite", "RJ01702695"))).creator, "ろたたた!");
-  assert.equal((await store.getWork(model.workKey("dlsite", "RJ000002"))).creator, "");
-  assert.equal((await store.getWork(model.workKey("dlsite", "RJ000003"))).creator, "別のサークル");
-  assert.equal((await store.getWork(model.workKey("fanza_books", "b1"))).creator, "ろたたた!");
+  const r = await store.clearSourceData("dlsite");
+  assert.equal(r.counts.works, 2);
+  assert.equal(r.counts.shelf_works, 1);
+  assert.equal(r.counts.enrich_attempts, 1);
 
-  // 冪等: 2回目は変更なし
-  const r2 = await store.repairDlsiteCreatorPropagation();
-  assert.equal(r2.updated, 0);
+  // DLsite の作品は消え、ブックスの作品は残る
+  assert.equal(await store.getWork(dlKey1), null);
+  assert.equal(await store.getWork(dlKey2), null);
+  assert.ok(await store.getWork(bkKey));
+  // 本棚そのものは残り、所属はブックス分だけ残る
+  const shelves = await store.listShelves();
+  assert.equal(shelves.length, 1);
+  const members = await store.shelfWorks(shelfId);
+  assert.deepEqual(members.map((w) => w.key), [bkKey]);
+  // 試行記録はブックス分だけ残る
+  const attempts = await backend.getAll("enrich_attempts");
+  assert.deepEqual(attempts.map((a) => a.work_key), [bkKey]);
+  // 同期履歴は履歴として残る
+  assert.equal((await backend.getAll("sync_runs")).length, runsBefore);
+  // 未知のソースはエラー
+  await assert.rejects(() => store.clearSourceData("unknown_source"));
+});
+
+test("clearAllData: 全ストアを空にし、その後も取り込み直せる", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "DL作品", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "komiflo", work_id: "123", title: "Komiflo作品", creator: "著者", category: "book", purchase_date: "" },
+  ]);
+  const dlKey = model.workKey("dlsite", "RJ000001");
+  await store.createShelf("テスト棚", "", [dlKey]);
+  await store.recordEnrichFailure(dlKey, false);
+  assert.ok((await backend.getAll("sync_runs")).length > 0);
+
+  const r = await store.clearAllData();
+  assert.equal(r.counts.works, 2);
+  assert.equal(r.counts.shelves, 1);
+  assert.equal(r.counts.shelf_works, 1);
+  assert.equal(r.counts.enrich_attempts, 1);
+  assert.ok(r.counts.sync_runs > 0);
+  for (const name of ["works", "shelves", "shelf_works", "sync_runs", "enrich_attempts"]) {
+    assert.deepEqual(await backend.getAll(name), [], name + " が空でない");
+  }
+
+  // リセット後も通常どおり取り込み直せる
+  const again = await store.importRows([
+    { source: "dlsite", work_id: "RJ000009", title: "取り直し", creator: "サークル", category: "game", purchase_date: "" },
+  ]);
+  assert.equal(again.added, 1);
+  assert.ok(await store.getWork(model.workKey("dlsite", "RJ000009")));
 });
 
 test("repairPublisherLabelFields: extra の値を基本情報へ引き上げる (冪等)", async () => {
