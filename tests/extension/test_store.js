@@ -262,7 +262,11 @@ test("work_id 正規化: ソースごとの正規形 (モデル規則)", () => {
   assert.equal(model.normaliseWorkId("fanza_doujin", "d_123456"), "d_123456");
   assert.equal(model.normaliseWorkId("fanza_books", "B915AWNMG03127"), "b915awnmg03127");
   assert.equal(model.normaliseWorkId("komiflo", " 1995 "), "1995");
-  assert.equal(model.normaliseWorkId("komiflo", "item/1995"), "1995");
+  // komiflo: 数字以外を含む ID は正規化では変えず、検証で弾く
+  // (数字の抜き出しは別作品への衝突を招くため。監査 Codex §5)
+  assert.equal(model.normaliseWorkId("komiflo", "item/1995"), "item/1995");
+  assert.equal(model.isValidWorkId("komiflo", "item/1995"), false);
+  assert.equal(model.isValidWorkId("komiflo", "1995"), true);
   // 数字部分には触れない
   assert.equal(model.normaliseWorkId("dlsite", "rj001230"), "RJ001230");
 });
@@ -457,4 +461,98 @@ test("URL 検証: https 以外とセッション系パラメータは除去さ�
   const work = await store.getWorkBySourceId("dlsite", "RJ111111");
   assert.equal(work.cover_url, null);
   assert.equal(work.detail_url, "https://play.dlsite.com/work/RJ111111?foo=1");
+});
+
+/* ---- 監査 B2: ID 検証・上限・CSV・URL サニタイズ ---- */
+
+test("ID 検証: 不正な work_id の行は取り込まれず skipped になる", async () => {
+  const store = newStore();
+  const result = await store.importRows([
+    { source: "dlsite", work_id: "RJ123", title: "正常" },
+    { source: "dlsite", work_id: "RJ123/../../evil", title: "パストラバーサル" },
+    { source: "dlsite", work_id: "XX999", title: "接頭辞不正" },
+    { source: "komiflo", work_id: "item/1995", title: "非数値" },
+    { source: "komiflo", work_id: "1995", title: "正常2" },
+    { source: "fanza_doujin", work_id: "d_123", title: "正常3" },
+    { source: "fanza_doujin", work_id: "cid=d_123", title: "クエリ混入" },
+  ]);
+  assert.equal(result.added, 3);
+  assert.equal(result.skipped, 4);
+});
+
+test("上限: MAX_ROWS を超える importRows は例外で、ストアは空のまま", async () => {
+  const store = newStore();
+  const rows = Array.from({ length: model.MAX_ROWS + 1 }, (_, i) => ({
+    source: "komiflo",
+    work_id: String(i + 1),
+    title: "t" + i,
+  }));
+  await assert.rejects(() => store.importRows(rows), /上限/);
+  const { total } = await store.listWorks({}, {});
+  assert.equal(total, 0);
+});
+
+test("上限: タイトルが長すぎる行は skipped になる", async () => {
+  const store = newStore();
+  const result = await store.importRows([
+    { source: "komiflo", work_id: "1", title: "x".repeat(2001) },
+    { source: "komiflo", work_id: "2", title: "正常" },
+  ]);
+  assert.equal(result.added, 1);
+  assert.equal(result.skipped, 1);
+});
+
+test("上限: 巨大なテキストの取り込みは例外になる", async () => {
+  const store = newStore();
+  const big = "x".repeat(model.MAX_IMPORT_BYTES + 1);
+  await assert.rejects(() => store.importCsvText(big), /上限/);
+  await assert.rejects(() => store.importJsonText(big), /上限/);
+});
+
+test("URL サニタイズ: userinfo は除去される", () => {
+  const row = model.normaliseRow({
+    source: "komiflo",
+    work_id: "7",
+    title: "t",
+    detail_url: "https://user:pass@store.komiflo.com/item/7",
+    cover_url: "https://user@t.komiflo.com/x.jpg",
+  });
+  assert.equal(row.detail_url, "https://store.komiflo.com/item/7");
+  assert.equal(row.cover_url, "https://t.komiflo.com/x.jpg");
+});
+
+test("CSV 数式インジェクション: 先頭の =, +, -, @ は無力化される", () => {
+  assert.equal(model.csvEscape("=2+5"), "'=2+5");
+  assert.equal(model.csvEscape("+cmd"), "'+cmd");
+  assert.equal(model.csvEscape("-2+3"), "'-2+3");
+  assert.equal(model.csvEscape("@SUM(A1)"), "'@SUM(A1)");
+  assert.equal(model.csvEscape("  =2+5"), "'  =2+5");
+  assert.equal(model.csvEscape("\t=2+5"), "'\t=2+5");
+  assert.equal(model.csvEscape("普通のタイトル"), "普通のタイトル");
+  const csv = model.buildCsv(["title"], [["=evil()"]]);
+  assert.ok(csv.includes("'=evil()"));
+});
+
+test("mergeWorks の原子性: 失敗時はロールバックされる", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "fanza_books", work_id: "b1", title: "残す方" },
+    { source: "fanza_books", work_id: "b2", title: "消す方" },
+  ]);
+  // トランザクションの途中で例外を起こすと、memory backend の
+  // transact はスナップショットへ巻き戻す
+  const key1 = model.workKey("fanza_books", "b1");
+  const key2 = model.workKey("fanza_books", "b2");
+  await assert.rejects(() =>
+    backend.transact(["works"], async (tx) => {
+      await tx.delete("works", key1);
+      throw new Error("boom");
+    })
+  );
+  assert.ok(await backend.get("works", key1));
+  // 通常の統合はこれまで通り動く
+  const merged = await store.mergeWorks(key1, key2);
+  assert.equal(merged.work_id, "b1");
+  assert.equal(await store.getWork(key2), null);
 });

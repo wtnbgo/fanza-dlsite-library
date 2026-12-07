@@ -72,6 +72,65 @@
       );
     }
 
+    function reqPromise(req) {
+      return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    /*
+     * 複数ストアを1つの IDB トランザクションで実行する。fn には同じ
+     * 契約 (get/getAll/put/delete) を持つトランザクション内 backend を
+     * 渡し、fn が例外を投げるか要求が失敗したら全体を abort する
+     * (部分書き込みを残さない)。fn の中では IDB 要求以外の非同期処理を
+     * 挟まないこと (トランザクションが先に閉じてしまうため)。
+     */
+    async function transact(storeNames, fn) {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeNames, "readwrite");
+        const scoped = {
+          get(name, key) {
+            return reqPromise(tx.objectStore(name).get(key)).then((v) =>
+              v === undefined ? null : v
+            );
+          },
+          getAll(name) {
+            return reqPromise(tx.objectStore(name).getAll());
+          },
+          put(name, value) {
+            return reqPromise(tx.objectStore(name).put(value));
+          },
+          delete(name, key) {
+            return reqPromise(tx.objectStore(name).delete(key));
+          },
+        };
+        let result;
+        let failed = false;
+        Promise.resolve()
+          .then(() => fn(scoped))
+          .then((r) => {
+            result = r;
+          })
+          .catch((e) => {
+            failed = true;
+            try {
+              tx.abort();
+            } catch (err) {
+              /* abort できなくても onerror/onabort 側で reject される */
+            }
+            reject(e);
+          });
+        tx.oncomplete = () => {
+          if (!failed) resolve(result);
+        };
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () =>
+          reject(tx.error || new Error("トランザクションが中断されました"));
+      });
+    }
+
     return {
       get(storeName, key) {
         return request(storeName, "readonly", (s) => s.get(key)).then((v) =>
@@ -87,6 +146,7 @@
       delete(storeName, key) {
         return request(storeName, "readwrite", (s) => s.delete(key));
       },
+      transact,
     };
   }
 

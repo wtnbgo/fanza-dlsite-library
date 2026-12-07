@@ -177,7 +177,10 @@
   }
 
   function csvEscape(value) {
-    const s = value == null ? "" : String(value);
+    let s = value == null ? "" : String(value);
+    // 表計算ソフトで数式として解釈されうる先頭は無力化する
+    // (lib/model.js の csvEscape と同じ規則)
+    if (/^[\s]*[=+\-@]/.test(s)) s = "'" + s;
     if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }

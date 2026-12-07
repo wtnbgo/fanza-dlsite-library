@@ -258,19 +258,36 @@ test("listKomifloPendingDetails: 未収集の komiflo 作品だけを上限つ�
     "テスト"
   );
   const all = await store.listKomifloPendingDetails(60);
-  // 収集済み・詳細URLなし・他ソースは対象外。並びは実効日の新しい順
+  // 収集済み・他ソースは対象外。詳細 URL は保存済み値ではなく
+  // 検証済み ID から組み立てるため、保存済み URL が無い作品も対象になる。
+  // 並びは実効日の新しい順
   assert.deepEqual(
     all.map((x) => x.work_id),
-    ["2", "1"]
+    ["4", "2", "1"]
   );
-  assert.deepEqual(all[0], {
+  assert.deepEqual(all[1], {
     work_id: "2",
     title: "未収集B",
     detail_url: "https://store.komiflo.com/item/2",
   });
   const capped = await store.listKomifloPendingDetails(1);
   assert.equal(capped.length, 1);
-  assert.equal(capped[0].work_id, "2");
+  assert.equal(capped[0].work_id, "4");
+});
+
+test("listKomifloPendingDetails: 保存済み detail_url が毒入りでも組み立て URL を返す", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "42",
+      title: "毒入り",
+      detail_url: "https://evil.example/item/42",
+    },
+  ]);
+  const pending = await store.listKomifloPendingDetails(10);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].detail_url, "https://store.komiflo.com/item/42");
 });
 
 test("normaliseRow: extra は文字列の組だけ通す", () => {

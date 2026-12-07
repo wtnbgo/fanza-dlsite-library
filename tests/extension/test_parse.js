@@ -101,3 +101,58 @@ test("販売停止ページは NotFoundError", () => {
     (e) => e.name === "NotFoundError"
   );
 });
+
+/* ---- 監査 B2: パーサの安全性 (上限・メモ化) ---- */
+
+const parseLib = require("../../extension/lib/parse.js");
+
+test("parseBySource: HTML 長の上限を超えると FetchError", () => {
+  const html = "x".repeat(parseLib.MAX_HTML_LENGTH + 1);
+  assert.throws(() => parseLib.parseBySource("fanza_doujin", html), (e) => {
+    assert.equal(e.name, "FetchError");
+    return true;
+  });
+  // 未知ソース ('constructor' 等) も FetchError
+  assert.throws(() => parseLib.parseBySource("constructor", "<html/>"), (e) => {
+    assert.equal(e.name, "FetchError");
+    return true;
+  });
+});
+
+function dlsiteHtml(payloadJson) {
+  return (
+    "<html><head><title>RJ123456 [サークル] テスト作品 | DLsite</title></head><body>" +
+    '<script type="application/json" data-nuxt-data="nuxt-app" data-ssr="true" id="__NUXT_DATA__">' +
+    payloadJson +
+    "</script></body></html>"
+  );
+}
+
+test("DLsite パーサ: 共有参照の DAG はメモ化で線形に解ける", () => {
+  // payload[i] = [i+1, i+1] の連鎖は、メモ化なしでは 2^40 に膨らむ。
+  // 完走すること自体がメモ化の証明になる。
+  const N = 40;
+  const payload = [];
+  for (let i = 0; i < N; i++) payload.push([i + 1, i + 1]);
+  payload.push({ product_id: "RJ123456", release_date: "2020-01-01" });
+  // work 要素の手前に DAG の根を置き、genres 経由で辿らせる
+  payload.unshift({ genres: 1 });
+  const html = dlsiteHtml(JSON.stringify(payload));
+  const started = Date.now();
+  const result = parseLib.parseBySource("dlsite", html);
+  assert.equal(result.release_date, "2020-01-01");
+  assert.ok(Date.now() - started < 5000, "メモ化されていれば即座に終わる");
+});
+
+test("DLsite パーサ: 入れ子が深すぎるペイロードは FetchError", () => {
+  // [i+1] の一方向連鎖を深さ上限 (100) より深くする
+  const N = 150;
+  const payload = [{ genres: 1 }];
+  for (let i = 1; i <= N; i++) payload.push([i + 1]);
+  payload.push({ product_id: "RJ123456", release_date: "2020-01-01" });
+  const html = dlsiteHtml(JSON.stringify(payload));
+  assert.throws(() => parseLib.parseBySource("dlsite", html), (e) => {
+    assert.equal(e.name, "FetchError");
+    return true;
+  });
+});

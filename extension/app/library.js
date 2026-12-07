@@ -955,6 +955,15 @@ function initDataActions() {
       flash("取り込むデータがありません", true);
       return;
     }
+    if (text.length > model.MAX_IMPORT_BYTES) {
+      flash(
+        "取り込みデータが上限 (" +
+          Math.floor(model.MAX_IMPORT_BYTES / 1024 / 1024) +
+          "MB) を超えています",
+        true
+      );
+      return;
+    }
     let format = $("import-format").value;
     if (format === "auto") {
       const name = file ? file.name.toLowerCase() : "";

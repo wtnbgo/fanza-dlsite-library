@@ -126,7 +126,8 @@
 
   function dmmInfoMap(html) {
     const info = {};
-    const re = /<dt[^>]*>([\s\S]*?)<\/dt>\s*<dd[^>]*>([\s\S]*?)<\/dd>/g;
+    // 遅延マッチの範囲を制限し、閉じタグの無い入力での二乗爆発を防ぐ
+    const re = /<dt[^>]*>([\s\S]{0,2000}?)<\/dt>\s*<dd[^>]*>([\s\S]{0,50000}?)<\/dd>/g;
     let m;
     while ((m = re.exec(html)) !== null) {
       const label = textOf(m[1]);
@@ -137,7 +138,7 @@
 
   function anchorTexts(fragment) {
     const out = [];
-    const re = /<a[^>]*>([\s\S]*?)<\/a>/g;
+    const re = /<a[^>]*>([\s\S]{0,5000}?)<\/a>/g;
     let m;
     while ((m = re.exec(fragment)) !== null) out.push(textOf(m[1]));
     return out;
@@ -188,7 +189,7 @@
 
   function scriptBodies(html) {
     const out = [];
-    const re = /<script[^>]*>([\s\S]*?)<\/script>/g;
+    const re = /<script[^>]*>([\s\S]{0,1500000}?)<\/script>/g;
     let m;
     while ((m = re.exec(html)) !== null) out.push(m[1]);
     return out;
@@ -219,35 +220,73 @@
     return null;
   }
 
-  function resolveValue(payload, idx, path) {
-    if (!Number.isInteger(idx) || idx < 0 || idx >= payload.length) return idx;
-    const value = payload[idx];
-    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      if (path && path.has(idx)) return null;
-      const next = new Set(path || []);
-      next.add(idx);
-      const out = {};
-      for (const [k, v] of Object.entries(value)) {
-        out[k] = Number.isInteger(v) ? resolveValue(payload, v, next) : v;
+  /*
+   * devalue ペイロードの参照解決。共有参照をメモ化して線形時間で解く
+   * (監査 F9 / Codex §6: メモ化なしでは DAG が 2^n に膨らむ)。
+   * 循環参照は解決中集合で検出して null にし、深さと総ノード数にも
+   * 上限を設けて、敵対的なページでも爆発しないようにする。
+   */
+  const MAX_RESOLVE_DEPTH = 100;
+  const MAX_RESOLVE_NODES = 200000;
+
+  function createResolver(payload) {
+    const memo = new Map();
+    const inProgress = new Set();
+    let nodes = 0;
+    function resolve(idx, depth) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= payload.length) return idx;
+      if (memo.has(idx)) return memo.get(idx);
+      if (inProgress.has(idx)) return null; // 循環参照
+      if (depth > MAX_RESOLVE_DEPTH) {
+        throw new FetchError("作品データの入れ子が深すぎます (DLsite)");
       }
-      return out;
-    }
-    if (Array.isArray(value)) {
-      if (
-        value.length &&
-        typeof value[0] === "string" &&
-        SPECIAL_FORMS.includes(value[0])
-      ) {
-        return value.length > 1 ? resolveValue(payload, value[1], path) : null;
+      nodes += 1;
+      if (nodes > MAX_RESOLVE_NODES) {
+        throw new FetchError("作品データが大きすぎます (DLsite)");
       }
-      if (path && path.has(idx)) return null;
-      const next = new Set(path || []);
-      next.add(idx);
-      return value.map((v) =>
-        Number.isInteger(v) ? resolveValue(payload, v, next) : v
-      );
+      const value = payload[idx];
+      if (value === null || typeof value !== "object") {
+        memo.set(idx, value);
+        return value;
+      }
+      inProgress.add(idx);
+      try {
+        let out;
+        if (Array.isArray(value)) {
+          if (
+            value.length &&
+            typeof value[0] === "string" &&
+            SPECIAL_FORMS.includes(value[0])
+          ) {
+            out = value.length > 1 ? resolve(value[1], depth + 1) : null;
+          } else {
+            out = value.map((v) =>
+              Number.isInteger(v) ? resolve(v, depth + 1) : v
+            );
+          }
+        } else {
+          out = {};
+          for (const [k, v] of Object.entries(value)) {
+            const resolved = Number.isInteger(v) ? resolve(v, depth + 1) : v;
+            if (k === "__proto__") {
+              Object.defineProperty(out, k, {
+                value: resolved,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            } else {
+              out[k] = resolved;
+            }
+          }
+        }
+        memo.set(idx, out);
+        return out;
+      } finally {
+        inProgress.delete(idx);
+      }
     }
-    return value;
+    return resolve;
   }
 
   function seriesFromJsonLd(html) {
@@ -288,10 +327,10 @@
     return tags;
   }
 
-  function payloadGenreList(payload, el, key) {
+  function payloadGenreList(resolve, el, key) {
     const value = el[key];
     if (!Number.isInteger(value)) return [];
-    const resolved = resolveValue(payload, value, null);
+    const resolved = resolve(value, 0);
     if (!Array.isArray(resolved)) return [];
     const tags = [];
     for (const item of resolved) {
@@ -307,10 +346,10 @@
       .filter((t) => t && t.length <= 25 && !t.includes("。") && !t.includes("！"));
   }
 
-  function dlsiteGenres(payload, html) {
+  function dlsiteGenres(resolve, payload, html) {
     for (const el of payload) {
       if (el && typeof el === "object" && !Array.isArray(el) && "genres" in el) {
-        const tags = payloadGenreList(payload, el, "genres");
+        const tags = payloadGenreList(resolve, el, "genres");
         if (tags.length) return tags;
       }
     }
@@ -322,12 +361,12 @@
           key !== "genres" &&
           key !== "custom_genres"
         ) {
-          const tags = payloadGenreList(payload, el, key);
+          const tags = payloadGenreList(resolve, el, key);
           if (tags.length) return tags;
         }
       }
     }
-    const m = /<(?:th|dt)[^>]*>\s*ジャンル\s*<\/(?:th|dt)>\s*<(?:td|dd)[^>]*>([\s\S]*?)<\/(?:td|dd)>/.exec(
+    const m = /<(?:th|dt)[^>]*>\s*ジャンル\s*<\/(?:th|dt)>\s*<(?:td|dd)[^>]*>([\s\S]{0,50000}?)<\/(?:td|dd)>/.exec(
       html
     );
     if (m) return genreTexts(m[1]);
@@ -342,8 +381,9 @@
       }
       throw new FetchError("作品データ (SSR ペイロード) が見つかりませんでした");
     }
+    const resolve = createResolver(payload);
     const workIdx = payload.findIndex(isWorkElement);
-    const work = resolveValue(payload, workIdx, null);
+    const work = resolve(workIdx, 0);
     if (!work || typeof work !== "object" || Array.isArray(work)) {
       throw new FetchError("作品データを解決できませんでした (DLsite)");
     }
@@ -367,7 +407,7 @@
     if (result.series === null) {
       result.series = seriesFromJsonLd(html);
     }
-    result.meta_tags = dlsiteGenres(payload, html);
+    result.meta_tags = dlsiteGenres(resolve, payload, html);
     return requireAny(result, "DLsite");
   }
 
@@ -377,10 +417,20 @@
     dlsite: parseDlsite,
   };
 
+  // 敵対的なページでも解析が爆発しないよう、入力 HTML の長さに上限を設ける
+  const MAX_HTML_LENGTH = 2 * 1024 * 1024;
+
   function parseBySource(source, html) {
-    const parser = PARSERS[source];
-    if (!parser) throw new FetchError("未対応のソースです: " + source);
-    return parser(html);
+    if (!Object.prototype.hasOwnProperty.call(PARSERS, source)) {
+      throw new FetchError("未対応のソースです: " + source);
+    }
+    const text = String(html == null ? "" : html);
+    if (text.length > MAX_HTML_LENGTH) {
+      throw new FetchError(
+        "ページの HTML が大きすぎます (" + text.length + " 文字)"
+      );
+    }
+    return PARSERS[source](text);
   }
 
   return {
@@ -389,6 +439,9 @@
     NotFoundError,
     CAPTCHA_MARKERS,
     NOT_FOUND_MARKERS,
+    MAX_HTML_LENGTH,
+    MAX_RESOLVE_DEPTH,
+    MAX_RESOLVE_NODES,
     parseDoujin,
     parseBooks,
     parseDlsite,

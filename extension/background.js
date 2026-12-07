@@ -83,8 +83,37 @@ async function fetchOnce(url) {
   return { finalUrl: resp.url, html: await resp.text() };
 }
 
+/*
+ * 詳細収集 fetch のリダイレクト先として許すホスト (監査 F2)。
+ * credentials 付きで自動追従するため、想定外のホストへ飛ばされた
+ * 場合は停止条件として扱う。
+ */
+const FETCH_ALLOWED_HOSTS = new Set([
+  "www.dmm.co.jp",
+  "book.dmm.co.jp",
+  "accounts.dmm.co.jp",
+  "www.dlsite.com",
+  "login.dlsite.com",
+]);
+
+function assertFetchHost(url) {
+  let host = "";
+  try {
+    host = new URL(url).host;
+  } catch (e) {
+    /* URL として解釈できない場合も想定外として扱う */
+  }
+  if (!FETCH_ALLOWED_HOSTS.has(host)) {
+    throw namedError(
+      "BlockedError",
+      "想定外のホストへリダイレクトされました: " + url
+    );
+  }
+}
+
 async function fetchPublicPage(url) {
   let res = await fetchOnce(url);
+  assertFetchHost(res.finalUrl);
   if (enrich.isAgeCheckUrl(res.finalUrl)) {
     // ブラウザで「同意する」を押すのと同じ declared=yes の URL を1回辿る
     try {
@@ -94,6 +123,7 @@ async function fetchPublicPage(url) {
       // ゲート側の失敗は致命的でない (本体の再取得結果で判定する)
     }
     res = await fetchOnce(url);
+    assertFetchHost(res.finalUrl);
     if (enrich.isAgeCheckUrl(res.finalUrl)) {
       throw namedError("BlockedError", "年齢確認を通過できませんでした: " + url);
     }
@@ -502,6 +532,31 @@ async function runKomifloItemStep(item) {
   await jobRegistry.register("komiflo_item", jobId, tab.id);
   try {
     await waitForTabComplete(tab.id);
+    // 開いた先が想定の作品ページであることを確認してから開始する
+    // (URL は検証済み ID から組み立ててあるが、リダイレクト等で
+    // 別ページに落ちていたら開始しない)
+    let loadedUrl = "";
+    try {
+      const loaded = await chrome.tabs.get(tab.id);
+      loadedUrl = (loaded && loaded.url) || "";
+    } catch (e) {
+      /* 取得できなければ不一致として扱う */
+    }
+    let pathname = "";
+    try {
+      pathname = new URL(loadedUrl).pathname;
+    } catch (e) {
+      /* そのまま不一致 */
+    }
+    if (
+      pathname !== "/item/" + item.work_id &&
+      pathname !== "/item/" + item.work_id + "/"
+    ) {
+      throw namedError(
+        "StepError",
+        label + " のページ URL が想定と異なります: " + (loadedUrl || "(取得できませんでした)")
+      );
+    }
     await sleepMs(TAB_SETTLE_MS);
     const done = waitForDone("komiflo_item", ITEM_STEP_TIMEOUT_MS, label, {
       jobId,

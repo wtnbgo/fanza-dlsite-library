@@ -18,13 +18,17 @@
     typeof module !== "undefined" && module.exports
       ? require("./parse.js")
       : root.__lcParse;
-  const api = factory(parse);
+  const model =
+    typeof module !== "undefined" && module.exports
+      ? require("./model.js")
+      : root.__lcModel;
+  const api = factory(parse, model);
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
     root.__lcEnrich = api;
   }
-})(typeof self !== "undefined" ? self : this, function (parse) {
+})(typeof self !== "undefined" ? self : this, function (parse, model) {
   const SETTINGS_KEY = "lcEnrichSettings";
   const ALARM_NAME = "lcEnrichTick";
   const DEFAULT_DAILY_MAX = 60;
@@ -40,26 +44,72 @@
    * 作品の公開詳細ページ URL を決める。
    * 保存済み detail_url は購入者向けページ (同人のマイライブラリ、
    * DLsite Play) のことがありログインなしでは読めないため、公開ページが
-   * work_id から組み立てられるソースはそちらを使う。ブックスだけは
-   * 保存済みの商品ページ URL をそのまま使う。
+   * work_id から組み立てられるソースはそちらを使う。
+   * 監査 F2 対応: URL は必ず検証済みの work_id から組み立てる。
+   * ブックスは商品ページ URL に数字の商品 ID が必要なため、保存済み
+   * detail_url をそのまま使わず、ホスト・パス形式・コードの一致を
+   * 検証したうえで数字部分だけを取り出して組み直す。検証できない
+   * 場合は null を返し、取得対象から外す。
    */
+  const BOOKS_PRODUCT_RE = /^\/product\/(\d+)\/([a-z0-9_]+)\/$/;
+
+  function booksUrlFromStored(work) {
+    if (!work.detail_url) return null;
+    let u;
+    try {
+      u = new URL(work.detail_url);
+    } catch (e) {
+      return null;
+    }
+    if (u.protocol !== "https:" || u.host !== "book.dmm.co.jp") return null;
+    const m = BOOKS_PRODUCT_RE.exec(u.pathname);
+    if (!m || m[2] !== work.work_id) return null;
+    return (
+      "https://book.dmm.co.jp/product/" +
+      m[1] +
+      "/" +
+      encodeURIComponent(work.work_id) +
+      "/"
+    );
+  }
+
   function detailUrlFor(work) {
+    if (!work) return null;
     const workId = work.work_id;
     // Komiflo の詳細ページは SPA + bot 保護で fetch では読めないため、
     // バックグラウンド収集の対象外 (キュー側でも除外している)。
     if (work.source === "komiflo") {
       return null;
     }
+    if (!model.isValidWorkId(work.source, workId)) return null;
     if (work.source === "fanza_doujin") {
-      return "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=" + workId + "/";
+      return (
+        "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=" +
+        encodeURIComponent(workId) +
+        "/"
+      );
     }
     if (work.source === "dlsite") {
       if (workId.startsWith("VJ")) {
-        return "https://www.dlsite.com/pro/work/=/product_id/" + workId + ".html";
+        return (
+          "https://www.dlsite.com/pro/work/=/product_id/" +
+          encodeURIComponent(workId) +
+          ".html"
+        );
       }
-      return "https://www.dlsite.com/maniax/work/=/product_id/" + workId + ".html";
+      if (workId.startsWith("RJ")) {
+        return (
+          "https://www.dlsite.com/maniax/work/=/product_id/" +
+          encodeURIComponent(workId) +
+          ".html"
+        );
+      }
+      return null; // BJ 等は公開ページの URL 形式が異なるため対象外
     }
-    return work.detail_url || null;
+    if (work.source === "fanza_books") {
+      return booksUrlFromStored(work);
+    }
+    return null;
   }
 
   // 停止条件に当たれば理由文字列、なければ null を返す

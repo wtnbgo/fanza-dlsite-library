@@ -38,6 +38,9 @@
 })(typeof self !== "undefined" ? self : this, function (model, komiflo) {
   const MAX_ATTEMPTS = 5;
   const EXPORT_FORMAT = "fanza-dlsite-library/1";
+  // 適用系ペイロードの件数上限 (監査 F7)
+  const MAX_ENRICH_ENTRIES = 5000;
+  const MAX_RECEIPT_PAIRS = 10000;
 
   function dedupe(list) {
     return Array.from(new Set(list || []));
@@ -118,17 +121,34 @@
     async function importRows(rawRows, opts = {}) {
       const note = opts.note || "";
       const kind = opts.kind || "import";
-      let added = 0;
-      let updated = 0;
+      if (!Array.isArray(rawRows)) {
+        throw new Error("取り込みデータが配列ではありません");
+      }
+      if (rawRows.length > model.MAX_ROWS) {
+        throw new Error(
+          "取り込み件数が上限 (" + model.MAX_ROWS + "件) を超えています"
+        );
+      }
+      /*
+       * 書き込み前に全行を正規化・検証する (監査 F7 / Codex §6)。
+       * 検証で落ちる行は skipped として数え、ペイロード自体が上限を
+       * 超える場合は例外にして、途中まで書かれる部分書き込みを防ぐ。
+       */
+      const rows = [];
       let skipped = 0;
-      const now = model.nowIso();
-      const sources = new Set();
-      for (const raw of rawRows || []) {
+      for (const raw of rawRows) {
         const row = model.normaliseRow(raw);
         if (!row) {
           skipped += 1;
           continue;
         }
+        rows.push(row);
+      }
+      let added = 0;
+      let updated = 0;
+      const now = model.nowIso();
+      const sources = new Set();
+      for (const row of rows) {
         sources.add(row.source);
         const key = model.workKey(row.source, row.work_id);
         const existing = await backend.get("works", key);
@@ -216,13 +236,36 @@
       }
     }
 
+    function assertImportSize(text) {
+      if (typeof text !== "string") {
+        throw new Error("取り込みデータが文字列ではありません");
+      }
+      if (text.length > model.MAX_IMPORT_BYTES) {
+        throw new Error(
+          "取り込みデータが上限 (" +
+            Math.floor(model.MAX_IMPORT_BYTES / 1024 / 1024) +
+            "MB) を超えています"
+        );
+      }
+    }
+
     async function importCsvText(text, note = "") {
+      assertImportSize(text);
       return importRows(model.parseCsv(text), { note });
     }
 
     async function importJsonText(text, note = "") {
+      assertImportSize(text);
       const data = JSON.parse(text);
       const rows = Array.isArray(data) ? data : data.works || [];
+      if (
+        data &&
+        !Array.isArray(data) &&
+        Array.isArray(data.shelves) &&
+        data.shelves.length > 1000
+      ) {
+        throw new Error("本棚の数が上限 (1000) を超えています");
+      }
       const result = await importRows(rows, { note });
       if (data && !Array.isArray(data) && data.shelves) {
         await restoreShelves(data.shelves);
@@ -504,11 +547,26 @@
      *   added_at / first_seen_at は古い方、last_seen_at は新しい方
      */
     async function mergeWorks(keepKey, dropKey) {
+      // backend が複数ストアのトランザクションを提供する場合は、
+      // 統合の書き込み一式をその中で行い、途中失敗で部分統合が
+      // 残らないようにする (監査 Codex §6)
+      if (typeof backend.transact === "function") {
+        await backend.transact(
+          ["works", "shelf_works", "enrich_attempts", "sync_runs"],
+          (tx) => mergeWorksWith(tx, keepKey, dropKey)
+        );
+      } else {
+        await mergeWorksWith(backend, keepKey, dropKey);
+      }
+      return getWork(keepKey);
+    }
+
+    async function mergeWorksWith(tx, keepKey, dropKey) {
       if (keepKey === dropKey) {
         throw new Error("同じ作品同士は統合できません");
       }
-      const keep = await backend.get("works", keepKey);
-      const drop = await backend.get("works", dropKey);
+      const keep = await tx.get("works", keepKey);
+      const drop = await tx.get("works", dropKey);
       if (!keep || !drop) {
         throw new Error("統合対象の作品が見つかりません");
       }
@@ -566,41 +624,68 @@
       rec.added_at = earlier(keep.added_at, drop.added_at);
       rec.first_seen_at = earlier(keep.first_seen_at, drop.first_seen_at);
       rec.last_seen_at = later(keep.last_seen_at, drop.last_seen_at);
-      await backend.put("works", rec);
+      await tx.put("works", rec);
 
       // 本棚所属を drop から keep へ移す (既に所属する本棚では重複させない)
-      const rows = await backend.getAll("shelf_works");
+      const rows = await tx.getAll("shelf_works");
       for (const r of rows) {
         if (r.work_key !== dropKey) continue;
-        await backend.delete("shelf_works", [r.shelf_id, dropKey]);
-        const dup = await backend.get("shelf_works", [r.shelf_id, keepKey]);
+        await tx.delete("shelf_works", [r.shelf_id, dropKey]);
+        const dup = await tx.get("shelf_works", [r.shelf_id, keepKey]);
         if (!dup) {
-          await backend.put("shelf_works", {
+          await tx.put("shelf_works", {
             shelf_id: r.shelf_id,
             work_key: keepKey,
             position: r.position || 0,
           });
         }
       }
-      await backend.delete("enrich_attempts", dropKey);
-      await backend.delete("works", dropKey);
-      await recordSyncRun("merge", {
+      await tx.delete("enrich_attempts", dropKey);
+      await tx.delete("works", dropKey);
+      await tx.put("sync_runs", {
+        kind: "merge",
         source: keep.source,
         note: "重複統合: " + drop.work_id + " → " + keep.work_id,
         added: 0,
         updated: 1,
+        created_at: model.nowIso(),
       });
-      return getWork(keepKey);
     }
 
     /* ---- 拡張メタの適用 (収集結果の一括反映) ---- */
 
     async function applyEnrichment(entries, note = "") {
+      if (!Array.isArray(entries)) {
+        throw new Error("適用データが配列ではありません");
+      }
+      if (entries.length > MAX_ENRICH_ENTRIES) {
+        throw new Error(
+          "適用件数が上限 (" + MAX_ENRICH_ENTRIES + "件) を超えています"
+        );
+      }
       let applied = 0;
       let missing = 0;
       const now = model.nowIso();
-      for (const entry of entries || []) {
+      for (const entry of entries) {
         if (!entry || !entry.source || !entry.work_id) {
+          missing += 1;
+          continue;
+        }
+        // 異常に長い項目を持つエントリは適用しない
+        const tooLong = (v) =>
+          typeof v === "string" && v.length > model.MAX_TEXT_FIELD;
+        if (
+          tooLong(entry.series) ||
+          tooLong(entry.release_date) ||
+          tooLong(entry.purchase_date) ||
+          tooLong(entry.cover_url) ||
+          (entry.extra &&
+            typeof entry.extra === "object" &&
+            (Object.keys(entry.extra).length > model.MAX_EXTRA_KEYS ||
+              Object.values(entry.extra).some((v) => tooLong(v)))) ||
+          (entry.meta_tags != null &&
+            model.splitTags(entry.meta_tags).length > model.MAX_TAGS)
+        ) {
           missing += 1;
           continue;
         }
@@ -708,6 +793,14 @@
      */
     async function applyReceiptDates(pairs, note = "") {
       if (!komiflo) throw new Error("komiflo ライブラリが読み込まれていません");
+      if (!Array.isArray(pairs)) {
+        throw new Error("適用データが配列ではありません");
+      }
+      if (pairs.length > MAX_RECEIPT_PAIRS) {
+        throw new Error(
+          "適用件数が上限 (" + MAX_RECEIPT_PAIRS + "件) を超えています"
+        );
+      }
       const works = await allWorks();
       const plan = komiflo.matchReceiptDates(works, pairs);
       for (const u of plan.updates) {
@@ -735,17 +828,22 @@
      * Komiflo の詳細はバックグラウンド fetch では取れないため、
      * ジョブランナーがタブで作品ページを開いて収集する。その対象を
      * 実効日 (購入日 ?? 取り込み日) の新しい順に最大 limit 件返す。
+     * 開く URL は保存済み detail_url をそのまま使わず、検証済みの
+     * 数値 ID から組み立てる (監査 F3)。
      */
     async function listKomifloPendingDetails(limit = 60) {
       const works = await allWorks();
       const pending = works.filter(
-        (w) => w.source === "komiflo" && !w.enriched_at && w.detail_url
+        (w) =>
+          w.source === "komiflo" &&
+          !w.enriched_at &&
+          model.isValidWorkId("komiflo", w.work_id)
       );
       const sorted = model.sortWorks(pending, "purchase_date", "desc");
       return sorted.slice(0, Math.max(0, limit)).map((w) => ({
         work_id: w.work_id,
         title: w.title,
-        detail_url: w.detail_url,
+        detail_url: "https://store.komiflo.com/item/" + w.work_id,
       }));
     }
 

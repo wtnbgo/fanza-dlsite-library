@@ -38,7 +38,7 @@ function createMemoryBackend() {
     return stores.get(name);
   }
 
-  return {
+  const api = {
     async get(storeName, key) {
       const v = table(storeName).get(normaliseKey(storeName, key));
       return v === undefined ? null : structuredClone(v);
@@ -60,7 +60,23 @@ function createMemoryBackend() {
     async delete(storeName, key) {
       table(storeName).delete(normaliseKey(storeName, key));
     },
+    // トランザクション: 対象ストアをスナップショットし、fn が例外を
+    // 投げたら巻き戻す (IndexedDB backend の transact と同じ契約)
+    async transact(storeNames, fn) {
+      const snapshot = new Map();
+      for (const name of storeNames) snapshot.set(name, new Map(table(name)));
+      const counterSnapshot = new Map(counters);
+      try {
+        return await fn(api);
+      } catch (e) {
+        for (const [name, tbl] of snapshot) stores.set(name, tbl);
+        counters.clear();
+        for (const [k, v] of counterSnapshot) counters.set(k, v);
+        throw e;
+      }
+    },
   };
+  return api;
 }
 
 module.exports = { createMemoryBackend };

@@ -43,6 +43,35 @@ author: "creator",
 
 const SESSION_PARAM_RE = /(session|token|sid|auth|passwd|password|secret|api[-_]?key)/i;
 
+/*
+ * work_id のソース別フォーマット。取り込み時と、URL を組み立てる前に
+ * 必ずこのパターンで検証する (監査 F2)。ブックスの商品コードには
+ * アンダースコアを含むもの (dmmmg_0408 等) が実在するため許可する。
+ */
+const WORK_ID_PATTERNS = {
+fanza_books: /^[a-z0-9_]+$/,
+fanza_doujin: /^d_\d+$/,
+dlsite: /^(RJ|VJ|BJ)\d+$/,
+komiflo: /^\d+$/,
+};
+
+function isValidWorkId(source, workId) {
+if (!Object.prototype.hasOwnProperty.call(WORK_ID_PATTERNS, source)) return false;
+return typeof workId === "string" && WORK_ID_PATTERNS[source].test(workId);
+}
+
+/*
+ * 取り込みペイロードの上限 (監査 F7 / Codex §6)。検証は書き込み前に
+ * 全行まとめて行い、上限超過のペイロードは部分書き込みせず弾く。
+ */
+const MAX_ROWS = 50000; // 1回の import で受け付ける行数
+const MAX_IMPORT_BYTES = 20 * 1024 * 1024; // CSV / JSON テキストの上限
+const MAX_TEXT_FIELD = 2000; // title / creator / category / series / extra 値
+const MAX_NOTE_FIELD = 10000; // note (手書きメモ) は少し緩める
+const MAX_URL_FIELD = 2000;
+const MAX_TAGS = 200;
+const MAX_EXTRA_KEYS = 50;
+
 function workKey(source, workId) {
 return source + "\u0000" + workId;
 }
@@ -69,11 +98,11 @@ return m? "d_" + m[1]: id;
 case "fanza_books":
 // 商品コードは小文字に統一する
 return id.toLowerCase();
-case "komiflo": {
-// 作品 ID は数字のみ (URL 等から拾った装飾が付いていても数字だけ残す)
-const digits = id.replace(/\D/g, "");
-return digits || id;
-}
+case "komiflo":
+// 作品 ID は数字のみ。数字以外を含む値は、数字だけを抜き出すと
+// 別の ID に衝突しうるため加工せず、そのまま返して検証側
+// (isValidWorkId) で弾く
+return id;
 default:
 return id;
 }
@@ -92,11 +121,11 @@ sign + p(Math.floor(a / 60)) + p(a % 60)
 );
 }
 
-/* https 以外は null にし、セッション類のクエリパラメータを除去する */
+/* https 以外は null にし、ユーザー情報とセッション類のクエリパラメータを除去する */
 function sanitiseUrl(url) {
 if (!url) return null;
 const text = String(url).trim();
-if (!text) return null;
+if (!text || text.length > MAX_URL_FIELD) return null;
 let parsed;
 try {
 parsed = new URL(text);
@@ -104,6 +133,8 @@ parsed = new URL(text);
 return null;
 }
 if (parsed.protocol!== "https:" ||!parsed.host) return null;
+parsed.username = "";
+parsed.password = "";
 const kept = [];
 for (const [k, v] of parsed.searchParams.entries()) {
 if (!SESSION_PARAM_RE.test(k)) kept.push([k, v]);
@@ -148,17 +179,25 @@ return null;
 * コレクター出力 / import ペイロードの1行を正規形にする。
 * 必須項目 (source, work_id) が無い行は null を返す。
 */
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function normaliseRow(raw) {
 if (!raw || typeof raw!== "object") return null;
 const row = {};
 for (const [k, v] of Object.entries(raw)) {
 if (k == null) continue;
-const key = ALIASES[String(k).trim()] || String(k).trim();
+const rawKey = String(k).trim();
+if (DANGEROUS_KEYS.has(rawKey)) continue;
+const key = Object.prototype.hasOwnProperty.call(ALIASES, rawKey)
+? ALIASES[rawKey]
+: rawKey;
 row[key] = v;
 }
 const source = String(row.source || "").trim();
 const workId = normaliseWorkId(source, row.work_id);
 if (!source ||!workId) return null;
+// ソースが既知で、work_id がソース別フォーマットに合う行だけを通す
+if (!isValidWorkId(source, workId)) return null;
 const out = {
 source,
 work_id: workId,
@@ -173,17 +212,18 @@ release_date: String(row.release_date || "").trim() || null,
 meta_tags: splitTags(row.meta_tags),
 page_count: parsePageCount(row.page_count),
 };
-if ("user_tags" in row) out.user_tags = splitTags(row.user_tags);
+if (Object.prototype.hasOwnProperty.call(row, "user_tags")) out.user_tags = splitTags(row.user_tags);
 // extra (出版社名・レーベル等のソース固有項目) は文字列の組だけ通す
 if (row.extra && typeof row.extra === "object" && !Array.isArray(row.extra)) {
 const extra = {};
 for (const [k, v] of Object.entries(row.extra)) {
+if (DANGEROUS_KEYS.has(String(k))) continue;
 if (v != null && v!== "") extra[String(k)] = String(v);
 }
 if (Object.keys(extra).length) out.extra = extra;
 }
 for (const optional of ["read_status", "note", "enriched_at"]) {
-if (optional in row && row[optional]!= null && row[optional]!== "") {
+if (Object.prototype.hasOwnProperty.call(row, optional) && row[optional]!= null && row[optional]!== "") {
 out[optional] = String(row[optional]);
 }
 }
@@ -191,9 +231,25 @@ out[optional] = String(row[optional]);
 // 保持できるよう任意項目として通す (Python 版の import はこれらを
 // 使わないが、未知の項目として読み飛ばされるだけで壊れない)
 for (const optional of ["added_at", "first_seen_at", "last_seen_at"]) {
-if (optional in row && row[optional]!= null && row[optional]!== "") {
+if (Object.prototype.hasOwnProperty.call(row, optional) && row[optional]!= null && row[optional]!== "") {
 out[optional] = String(row[optional]);
 }
+}
+// フィールド長の上限を超える行は弾く (監査 F7)
+const tooLong = (v, n) => typeof v === "string" && v.length > n;
+if (
+tooLong(out.title, MAX_TEXT_FIELD) ||
+tooLong(out.creator, MAX_TEXT_FIELD) ||
+tooLong(out.category, MAX_TEXT_FIELD) ||
+tooLong(out.series, MAX_TEXT_FIELD) ||
+tooLong(out.note, MAX_NOTE_FIELD) ||
+out.meta_tags.length > MAX_TAGS ||
+(out.user_tags && out.user_tags.length > MAX_TAGS) ||
+(out.extra &&
+(Object.keys(out.extra).length > MAX_EXTRA_KEYS ||
+Object.values(out.extra).some((v) => tooLong(v, MAX_TEXT_FIELD))))
+) {
+return null;
 }
 return out;
 }
@@ -211,8 +267,16 @@ return work.purchase_date || work.added_at || work.first_seen_at || null;
 
 /* ---- CSV ---- */
 
+/*
+ * CSV セルのエスケープ。引用符処理に加え、表計算ソフトで数式として
+ * 解釈されうる先頭 (= + - @、空白・タブ・改行の後のものも含む) には
+ * シングルクォートを前置して無力化する (監査 F5 / Codex §1)。
+ */
+const FORMULA_LEAD_RE = /^[\s]*[=+\-@]/;
+
 function csvEscape(value) {
-const s = value == null? "": String(value);
+let s = value == null? "": String(value);
+if (FORMULA_LEAD_RE.test(s)) s = "'" + s;
 if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
 return s;
 }
@@ -420,6 +484,15 @@ SOURCE_LABELS,
 READ_STATUSES,
 CANONICAL_COLUMNS,
 ALIASES,
+WORK_ID_PATTERNS,
+isValidWorkId,
+MAX_ROWS,
+MAX_IMPORT_BYTES,
+MAX_TEXT_FIELD,
+MAX_NOTE_FIELD,
+MAX_URL_FIELD,
+MAX_TAGS,
+MAX_EXTRA_KEYS,
 workKey,
 normaliseWorkId,
 nowIso,
