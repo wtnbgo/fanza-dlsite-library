@@ -449,6 +449,49 @@ async function runJob(label, body) {
   }
 }
 
+/*
+ * ポップアップからの強制終了 (LC_FORCE_CANCEL)。
+ *
+ * ワーカーが生きていれば、実行中ステップの待機 (doneWaiters) をすべて
+ * 強制終了エラーで settle してジョブ本体を巻き戻す (最終ステータスは
+ * runJob 側が running:false で書き直すため、ここの書き込みと競合しても
+ * 終状態は running:false で一致する)。あわせてコレクターのジョブ状態
+ * (lcCollectorJob:<source>) と登録簿 (lcActiveJobs) を
+ * chrome.storage.session から消し、開いているページが遷移時にジョブを
+ * 再開したり、残ったジョブ ID で完了・取り込みを照合通過したり
+ * できないようにする。
+ *
+ * ワーカー再起動直後でメモリ上にジョブが無い場合も、保存済み
+ * ステータスを running:false に書き換えてポップアップのブロックを
+ * 即座に解除する (タブを閉じても拡張を再読み込みしても消えなかった
+ * 「実行中」のまま固まる状態への対処。2026-12-07 実地報告)。
+ */
+async function forceCancelJob() {
+  for (const waiter of Array.from(doneWaiters.values())) {
+    waiter.settle(
+      null,
+      namedError("StepError", "ジョブが強制終了されました")
+    );
+  }
+  try {
+    const jobState = jobLib.createJobState(chrome.storage.session);
+    const sources = [...Object.keys(JOB_SOURCES), "komiflo_item"];
+    for (const source of sources) {
+      await jobState.clear(source);
+      await jobRegistry.clear(source);
+    }
+    // 登録簿はキーごと消して、想定外のソース分も残さない
+    await chrome.storage.session.remove(jobLib.ACTIVE_KEY);
+  } catch (e) {
+    /* セッション側を消せなくてもステータスの解除は続ける */
+  }
+  await setJobStatus({
+    running: false,
+    step: "",
+    message: "ジョブを強制終了しました",
+  });
+}
+
 // 末尾スラッシュの有無だけが違う URL は同一ページとみなす
 // (サーバー側の正規化で付いたり消えたりするため)
 function samePageUrl(actual, expected) {
@@ -724,8 +767,9 @@ function startKomifloBundle() {
 /* ---- メッセージ ----
  *
  * 送信元の検証方針 (監査 F4 / Codex §2):
- * - 制御系 (概要取得・詳細収集の再開/即時実行・ジョブ開始) は拡張機能の
- *   ページ (ポップアップ / アプリ画面) からのみ受け付ける
+ * - 制御系 (概要取得・詳細収集の再開/即時実行・ジョブ開始・ジョブ
+ *   強制終了) は拡張機能のページ (ポップアップ / アプリ画面) からのみ
+ *   受け付ける
  * - データ系 (取り込み・拡張メタ適用・明細適用) は、対象ソースの
  *   ホストで動くコンテンツスクリプトからのみ受け付け、さらに
  *   ワーカー発行ジョブの登録簿 (ジョブ ID + タブ) と照合する
@@ -898,6 +942,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     tick().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === "LC_FORCE_CANCEL") {
+    // ポップアップの「ジョブを強制終了」。固まったジョブの解除が目的なので、
+    // 実行中ジョブの有無にかかわらず受け付ける (ワーカー再起動直後の
+    // stale な保存済みステータスもここで解除できる)
+    (async () => {
+      if (!isExtensionPageSender(sender)) {
+        deny(sendResponse, "送信元が確認できません");
+        return;
+      }
+      await forceCancelJob();
+      sendResponse({ ok: true, message: "ジョブを強制終了しました" });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
     return true;
   }
 

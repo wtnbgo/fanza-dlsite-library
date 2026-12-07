@@ -11,6 +11,7 @@
   .source .page { color: #6b7280; font-size: 12px; margin-bottom: 8px; word-break: break-all; }
   button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font-size: 13px; }
   button:disabled { background: #9ca3af; cursor: not-allowed; }
+  #force-cancel { background: #b91c1c; }
   #status { margin-top: 10px; line-height: 1.5; white-space: pre-line; }
   #last { margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 8px; line-height: 1.5; }
   .ok { color: #047857; }
@@ -56,6 +57,9 @@
     <button data-run="komiflo_bundle" type="button">Komiflo まとめて収集（一覧→購入日→作品詳細）</button>
   </div>
 
+  <p id="force-cancel-row" hidden>
+    <button id="force-cancel" type="button">ジョブを強制終了</button>
+  </p>
   <div id="status"></div>
   <div id="last"></div>
 

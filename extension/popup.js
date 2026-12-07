@@ -9,6 +9,8 @@
  * ジョブの状態は chrome.storage.local の lcJobStatus に記録されるため、
  * ポップアップを開き直しても進捗・結果が分かる。ボタンの有効/無効は
  * lcJobStatus.running に連動させる。
+ * ジョブが固まった場合は「ジョブを強制終了」ボタン (running の間だけ
+ * 表示) でワーカーに LC_FORCE_CANCEL を送り、状態を強制解除できる。
  */
 
 function setStatus(text) {
@@ -56,6 +58,11 @@ function setRunButtonsEnabled(enabled) {
   }
 }
 
+function setForceCancelVisible(visible) {
+  const row = document.getElementById("force-cancel-row");
+  if (row) row.hidden = !visible;
+}
+
 // サービスワーカーが途中で終了すると running のまま古い状態が残る
 // ことがあるため、更新から時間が経った running は失効扱いにする
 // (バックグラウンド側のステップ上限 10分より少し長く取る)
@@ -63,6 +70,9 @@ const JOB_STALE_MS = 11 * 60 * 1000;
 
 function renderJobStatus(st) {
   if (!st) return;
+  // 強制終了ボタンは running の間だけ出す (失効扱いの stale でも、
+  // 保存上の running が立っている限り解除できるよう表示する)
+  setForceCancelVisible(!!st.running);
   const stale =
     st.updatedAt &&
     Date.now() - new Date(st.updatedAt).getTime() > JOB_STALE_MS;
@@ -114,12 +124,41 @@ async function startRun(kind) {
   );
 }
 
+async function forceCancel() {
+  const btn = document.getElementById("force-cancel");
+  if (btn) btn.disabled = true;
+  setStatus("ジョブを強制終了しています…");
+  let resp = null;
+  try {
+    resp = await chrome.runtime.sendMessage({ type: "LC_FORCE_CANCEL" });
+  } catch (e) {
+    /* 応答が無い場合は下で汎用メッセージを出す */
+  }
+  if (resp && resp.ok) {
+    // ワーカーが lcJobStatus を書き換えると storage.onChanged 経由で
+    // renderJobStatus が再描画する。ここでも即座に反映しておく。
+    setStatus(resp.message || "ジョブを強制終了しました");
+    setRunButtonsEnabled(true);
+    setForceCancelVisible(false);
+  } else {
+    setStatus(
+      (resp && resp.message) ||
+        "強制終了できませんでした。拡張機能を再読み込みしてから試してください。"
+    );
+  }
+  if (btn) btn.disabled = false;
+}
+
 async function init() {
   const openBtn = document.getElementById("open-app");
   if (openBtn) {
     openBtn.addEventListener("click", () => {
       chrome.tabs.create({ url: chrome.runtime.getURL("app/library.html") });
     });
+  }
+  const forceBtn = document.getElementById("force-cancel");
+  if (forceBtn) {
+    forceBtn.addEventListener("click", forceCancel);
   }
   for (const btn of document.querySelectorAll("button[data-run]")) {
     btn.addEventListener("click", () => startRun(btn.getAttribute("data-run")));
