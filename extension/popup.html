@@ -12,6 +12,20 @@
   button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font-size: 13px; }
   button:disabled { background: #9ca3af; cursor: not-allowed; }
   #force-cancel { background: #b91c1c; }
+  .jobstatus { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+  .job-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .job-kind { font-weight: 700; }
+  .job-state { font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 8px; background: #e5e7eb; color: #374151; white-space: nowrap; }
+  .job-state.running { background: #dbeafe; color: #1d4ed8; }
+  .job-state.done { background: #d1fae5; color: #047857; }
+  .job-state.failed { background: #fee2e2; color: #b91c1c; }
+  .job-state.stale { background: #fef3c7; color: #92400e; }
+  .job-bar { height: 6px; background: #e5e7eb; border-radius: 3px; overflow: hidden; margin: 8px 0 2px; }
+  #job-bar-fill { height: 100%; background: #2563eb; width: 0%; transition: width 0.3s; }
+  .job-line { line-height: 1.5; margin-top: 4px; word-break: break-all; }
+  #job-message { white-space: pre-line; }
+  .job-line:empty { display: none; }
+  #job-current { font-weight: 600; }
   #status { margin-top: 10px; line-height: 1.5; white-space: pre-line; }
   #last { margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 8px; line-height: 1.5; }
   .ok { color: #047857; }
@@ -24,6 +38,20 @@
     <button id="open-app" type="button">蔵書アプリを開く</button>
   </p>
   <p class="note" id="overview"></p>
+
+  <div class="jobstatus" id="job-status">
+    <div class="job-head">
+      <span class="job-kind" id="job-kind">収集ジョブ</span>
+      <span class="job-state" id="job-state"></span>
+    </div>
+    <div class="job-line" id="job-step"></div>
+    <div class="job-bar" id="job-bar" hidden><div id="job-bar-fill"></div></div>
+    <div class="job-line" id="job-counts"></div>
+    <div class="job-line" id="job-current"></div>
+    <div class="job-line" id="job-message"></div>
+    <div class="job-line note" id="job-time"></div>
+  </div>
+
   <p class="note">
     ボタンを押すと、対象ページを自動で開いて (開いていればそのタブで)
     収集を開始します。対象サイトには普段どおりログインしておいてください。
@@ -69,6 +97,7 @@
   <div id="status"></div>
   <div id="last"></div>
 
+  <script src="lib/jobstatus.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

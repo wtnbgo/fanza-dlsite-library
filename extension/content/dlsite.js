@@ -258,8 +258,12 @@
       job.counts[cat] = Object.keys(rows).length - before;
       job.index += 1;
       await saveJob(job);
-      C.updateOverlay(
-        "カテゴリ「" + cat + "」: " + job.counts[cat] + "件 (累計 " + Object.keys(rows).length + "件)"
+      // オーバーレイ表示 + ワーカー経由でポップアップのジョブ状態にも
+      // 累計件数を流す (reportProgress は内部で updateOverlay も行う)
+      C.reportProgress(
+        SOURCE,
+        "カテゴリ「" + cat + "」: " + job.counts[cat] + "件 (累計 " + Object.keys(rows).length + "件)",
+        Object.keys(rows).length
       );
       await C.pace(600);
       if (job.index < CATEGORIES.length) {

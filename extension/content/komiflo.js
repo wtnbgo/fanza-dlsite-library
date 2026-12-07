@@ -373,9 +373,13 @@
         // 戻された場合でも成立する)
         return finishCatalog(job);
       }
-      C.updateOverlay(
+      // オーバーレイ表示 + ワーカー経由でポップアップのジョブ状態にも
+      // 累計件数を流す (reportProgress は内部で updateOverlay も行う)
+      C.reportProgress(
+        SOURCE,
         "購入一覧 " + (currentPage + 1) + "ページ目: " + pageIds.length +
-        "件 (累計 " + Object.keys(rows).length + "件)"
+        "件 (累計 " + Object.keys(rows).length + "件)",
+        Object.keys(rows).length
       );
       // ページネーションのリンクから最終ページが分かる場合は、範囲外の
       // 次ページへ遷移して描画待ちで固まらずに、ここで終端する

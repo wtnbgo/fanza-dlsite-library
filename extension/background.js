@@ -353,23 +353,75 @@ function tryBeginJob() {
   return true;
 }
 
-async function runJob(label, body) {
+// 強制終了ボタンから止められたかどうか (runJob の終了ステータスを
+// "failed" ではなく "stopped" に振り分けるために使う)
+let forceCancelRequested = false;
+
+// 目録コレクターの LC_PROGRESS を lcJobStatus へ反映する際の重複除け
+// (同人のスクロール収集など、同じ内容が繰り返し届くため)
+let lastProgressKey = "";
+
+/*
+ * ジョブの開始・終了で lcJobStatus に書く形 (表示整形は
+ * lib/jobstatus.js が担当する):
+ * - 開始時: kind / state / startedAt を立て、カウンタ類はリセットする
+ *   (前回ジョブの件数が残らないようにするため)。ok / failed / skipped
+ *   は詳細収集系だけが数えるので、それ以外のジョブでは null にして
+ *   「内訳なし (done = 収集済み件数)」と区別する
+ * - 終了時: state (done / failed / stopped) と finishedAt を書く。
+ *   カウンタ類は本体側の最後の書き込みがそのまま残る (マージのため)
+ */
+async function runJob(label, body, kind) {
+  forceCancelRequested = false;
+  lastProgressKey = "";
+  const detailStyle = kind === "detail" || kind === "detail_one";
   await setJobStatus({
     running: true,
+    state: "running",
+    kind: kind || "",
     label,
     step: "",
     message: label + " を開始しました",
+    startedAt: model.nowIso(),
+    finishedAt: null,
+    total: null,
+    done: 0,
+    ok: detailStyle ? 0 : null,
+    failed: detailStyle ? 0 : null,
+    skipped: detailStyle ? 0 : null,
+    current: "",
   });
   try {
     const summary = await body();
-    await setJobStatus({ running: false, step: "", message: summary });
-  } catch (e) {
-    const message = (e && e.message) || String(e);
     await setJobStatus({
       running: false,
+      state: "done",
       step: "",
-      message: "中止しました: " + message,
+      current: "",
+      message: summary,
+      finishedAt: model.nowIso(),
     });
+  } catch (e) {
+    if (forceCancelRequested) {
+      await setJobStatus({
+        running: false,
+        state: "stopped",
+        step: "",
+        current: "",
+        message: "ジョブを強制終了しました",
+        finishedAt: model.nowIso(),
+      });
+    } else {
+      const message = (e && e.message) || String(e);
+      await setJobStatus({
+        running: false,
+        state: "failed",
+        step: "",
+        current: "",
+        message: "中止しました: " + message,
+        finishedAt: model.nowIso(),
+      });
+    }
   } finally {
     jobRunning = false;
   }
@@ -393,6 +445,10 @@ async function runJob(label, body) {
  * 「実行中」のまま固まる状態への対処。2026-12-07 実地報告)。
  */
 async function forceCancelJob() {
+  // runJob 側の終了書き込みが state を "stopped" に振り分けるための印。
+  // ワーカー再起動直後でメモリ上にジョブが無い場合は、この後の
+  // setJobStatus がそのまま最終状態になる
+  forceCancelRequested = true;
   for (const waiter of Array.from(doneWaiters.values())) {
     waiter.settle(
       null,
@@ -413,8 +469,11 @@ async function forceCancelJob() {
   }
   await setJobStatus({
     running: false,
+    state: "stopped",
     step: "",
+    current: "",
     message: "ジョブを強制終了しました",
+    finishedAt: model.nowIso(),
   });
 }
 
@@ -991,13 +1050,30 @@ async function runDetailItemsStep(items, store) {
       };
     }
   }
+  // ポップアップ表示用の進捗カウンタ。総数は対象全件 (URL を組み立て
+  // られずスキップになる作品も含む) で、スキップ分は最初から
+  // 処理済みに数える
+  const skipCount = items.length - visitItems.length;
+  let okCount = 0;
+  let failCount = 0;
+  const progressPatch = (extra) => ({
+    total: items.length,
+    done: skipCount + okCount + failCount,
+    ok: okCount,
+    failed: failCount,
+    skipped: skipCount,
+    ...(extra || {}),
+  });
   if (!visitItems.length) {
+    await setJobStatus(progressPatch({ step: "詳細収集" }));
     return summariseDetailRun(items, resultsByKey);
   }
-  await setJobStatus({
-    step: "詳細収集",
-    message: "詳細収集のタブを開いています…",
-  });
+  await setJobStatus(
+    progressPatch({
+      step: "詳細収集",
+      message: "詳細収集のタブを開いています…",
+    })
+  );
   const sup = {
     jobId: jobLib.newJobId(),
     tabId: null,
@@ -1025,12 +1101,21 @@ async function runDetailItemsStep(items, store) {
         if (!(await jobRegistry.check(DETAIL_JOB_SOURCE, sup.jobId, sup.tabId))) {
           throw namedError("StepError", "ジョブが強制終了されました");
         }
-        await setJobStatus({
-          step: "詳細収集",
-          message:
-            "詳細収集 " + (i + 1) + "/" + visitItems.length + ": " +
-            model.SOURCE_LABELS[item.source] + " 「" + (item.title || item.work_id) + "」",
-        });
+        const itemTitle = item.title || item.work_id;
+        await setJobStatus(
+          progressPatch({
+            step: "詳細収集",
+            message:
+              "詳細収集 " + (i + 1) + "/" + visitItems.length + ": " +
+              model.SOURCE_LABELS[item.source] + " 「" + itemTitle + "」",
+            current:
+              model.SOURCE_LABELS[item.source] + " 「" +
+              (String(itemTitle).length > 60
+                ? String(itemTitle).slice(0, 60) + "…"
+                : itemTitle) +
+              "」",
+          })
+        );
         const step = await superviseDetailItemStep(sup, item);
         if (step.kind === "giveup") {
           return finishDetailRunInterrupted(
@@ -1061,19 +1146,23 @@ async function runDetailItemsStep(items, store) {
           );
           if (entry && entry.ok) {
             resultsByKey[item.key] = { ok: true, reason: "" };
+            okCount += 1;
           } else {
             const reason = entry
               ? entry.reason || "収集に失敗しました"
               : "結果が返りませんでした";
             resultsByKey[item.key] = { ok: false, reason };
+            failCount += 1;
             // 失敗は試行として数える (販売停止等は即座に打ち切る)
             await store.recordEnrichFailure(item.key, !!(entry && entry.notFound));
           }
         } else if (step.kind === "item-failed") {
           resultsByKey[item.key] = { ok: false, reason: step.reason };
+          failCount += 1;
           await store.recordEnrichFailure(item.key, false);
         } else if (step.kind === "recreate") {
           resultsByKey[item.key] = { ok: false, reason: "処理が中断されました" };
+          failCount += 1;
           await store.recordEnrichFailure(item.key, false);
           sup.recreations += 1;
           const nextItem = visitItems[i + 1] || null;
@@ -1090,6 +1179,9 @@ async function runDetailItemsStep(items, store) {
             await recreateDetailTab(sup, nextItem);
           }
         }
+        // この作品の結果をカウンタへ反映する (中断で戻る giveup /
+        // blocked は、直前の作品開始時点のカウンタが最終表示になる)
+        await setJobStatus(progressPatch({ step: "詳細収集" }));
       }
       return summariseDetailRun(items, resultsByKey);
     } finally {
@@ -1124,7 +1216,7 @@ function startDetailJob() {
           " 件まで処理しました。残りは次回の実行で収集されます)"
         : "")
     );
-  });
+  }, "detail");
 }
 
 // 1作品だけの詳細再取得 (アプリの作品詳細から)。対象判定 (未収集
@@ -1151,7 +1243,7 @@ function startDetailOneJob(source, workId) {
       store
     );
     return r.summary;
-  });
+  }, "detail_one");
 }
 
 function startSourceJob(source) {
@@ -1159,7 +1251,7 @@ function startSourceJob(source) {
   runJob(spec.label + " の収集", async () => {
     const result = await runCatalogStep(source, spec.label);
     return result.summary;
-  });
+  }, "catalog");
 }
 
 function startKomifloBundle() {
@@ -1170,7 +1262,7 @@ function startKomifloBundle() {
       "Komiflo まとめて収集が完了しました (購入一覧・購入明細を取り込みました)。" +
       "作品詳細は「詳細収集」でまとめて収集できます。"
     );
-  });
+  }, "komiflo_bundle");
 }
 
 /* ---- メッセージ ----
@@ -1271,19 +1363,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "LC_PROGRESS") {
-    // 詳細収集ジョブの途中経過をジョブステータスへ反映する
-    // (ポップアップが開き直されても進捗が追えるようにするため。
-    // ポップアップ自身も LC_PROGRESS を直接受けて表示する)。
+    // コレクターの途中経過をジョブステータスへ反映する
+    // (ポップアップが開き直されても進捗が追えるようにするため)。
     // 送信元は対象ホストのコンテンツスクリプトに限る。
-    if (
-      jobRunning &&
-      msg.source === DETAIL_JOB_SOURCE &&
-      typeof msg.message === "string" &&
-      sender &&
-      sender.tab
-    ) {
-      setJobStatus({ step: "詳細収集", message: msg.message });
+    if (!jobRunning || typeof msg.message !== "string" || !sender || !sender.tab) {
+      return;
     }
+    if (msg.source === DETAIL_JOB_SOURCE) {
+      // 詳細収集中のページ側からの経過 (Komiflo の描画待ちなど)。
+      // 件数カウンタはワーカー側のループが持つので、ここでは
+      // メッセージだけを差し替える
+      setJobStatus({ step: "詳細収集", message: msg.message });
+      return;
+    }
+    // 目録コレクター: 送信元ホストを照合してから反映する。
+    // count は「ここまでの収集済み件数」として報告されるソース
+    // (ブックス / 同人 / DLsite / Komiflo 一覧) だけ done に写す。
+    // Komiflo 明細の count はタイトル件数で意味が違うため写さない。
+    // 総数はブックスだけが報告文に含める (全N件) ため、そこから拾う
+    if (!contentSenderOk(sender, msg.source)) return;
+    const patch = { message: msg.message };
+    if (
+      typeof msg.count === "number" &&
+      isFinite(msg.count) &&
+      (msg.source === "fanza_books" ||
+        msg.source === "fanza_doujin" ||
+        msg.source === "dlsite" ||
+        msg.source === "komiflo")
+    ) {
+      patch.done = Math.max(0, Math.floor(msg.count));
+    }
+    if (msg.source === "fanza_books") {
+      const tm = /全\s*([\d,]+)\s*件/.exec(msg.message);
+      if (tm) patch.total = parseInt(tm[1].replace(/,/g, ""), 10);
+    }
+    const key =
+      msg.source + "|" + patch.message + "|" +
+      (patch.done != null ? patch.done : "") + "|" +
+      (patch.total != null ? patch.total : "");
+    if (key === lastProgressKey) return;
+    lastProgressKey = key;
+    setJobStatus(patch);
     return;
   }
 
