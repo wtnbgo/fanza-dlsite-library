@@ -260,23 +260,14 @@ function badges(work) {
 }
 
 /*
- * 「読む」リンクの遷移先。Komiflo の detail_url (ストアの作品ページ) は
- * 新規タブで直接開くと空/404 になる (タブ単位のセッション状態が必要)
- * ため、実際の閲覧先であるビューア (購入一覧の「今すぐ読む」) を指す。
- * 他ソースは detail_url をそのまま使う。URL が無ければ空文字を返す。
+ * 「読む」リンクの遷移先。全ソース共通で detail_url (公式の作品ページ)
+ * を使う。URL が無ければ空文字を返す。
+ * 注: Komiflo は一時期ビューア (komiflo.com/comics/…) を指したが、
+ * ビューアもサイト外からの直リンクでは開けないため detail_url に戻した。
  */
 function readUrlFor(work) {
   if (!work) return "";
-  if (work.source === "komiflo" && work.work_id) {
-    return "https://komiflo.com/comics/" + work.work_id + "/1";
-  }
   return work.detail_url || "";
-}
-
-function readLabelFor(work) {
-  return work && work.source === "komiflo"
-    ? "読む (ビューア)"
-    : "読む (公式サイト)";
 }
 
 // 一覧 (カード/行) 用のコンパクトな「読む」リンク。カード自体のクリック
@@ -421,7 +412,7 @@ async function openDetail(key) {
           target: "_blank",
           rel: "noopener",
         },
-        readLabelFor(work)
+        "読む (公式サイト)"
       )
     : null;
 
