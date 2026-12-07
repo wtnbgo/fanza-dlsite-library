@@ -441,6 +441,31 @@
       return { scanned: works.length, updated };
     }
 
+    /*
+     * ブックスの著者欄の誤記録修復 (一回きり・冪等)。
+     * 本棚カードでは、販売終了の作品は著者の位置に「販売終了」の状態
+     * 表示が出て、著者表示が無い作品は "----" のプレースホルダが出る。
+     * 旧コレクターはどちらも著者として記録してしまったため、著者が
+     * ちょうど「販売終了」または "----" のブックス行は著者を空欄に
+     * 戻す。空欄になった作品は、詳細収集で商品ページの「作家」から
+     * 後から埋められる。実在の著者名には触らない。
+     * 戻り値: { scanned, updated }
+     */
+    const BOOKS_BAD_CREATORS = ["販売終了", "----"];
+
+    async function repairBooksCreatorPlaceholders() {
+      const works = await allWorks();
+      let updated = 0;
+      for (const w of works) {
+        if (w.source !== "fanza_books") continue;
+        if (BOOKS_BAD_CREATORS.includes(w.creator)) {
+          await backend.put("works", { ...w, creator: "" });
+          updated += 1;
+        }
+      }
+      return { scanned: works.length, updated };
+    }
+
     async function restoreShelves(shelves) {
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
@@ -1064,6 +1089,12 @@
       if (rec.source === "fanza_books" && parsed.category) {
         rec.category = parsed.category;
       }
+      // 著者はブックスのみ、空欄の場合だけ詳細ページの「作家」で埋める
+      // (販売終了カード等で本棚から著者が取れなかった作品の補完。
+      // 既存の著者は決して上書きしない)
+      if (rec.source === "fanza_books" && parsed.creator && !rec.creator) {
+        rec.creator = String(parsed.creator);
+      }
       // 出版社・レーベルは基本情報フィールドとして適用する
       if (parsed.publisher) rec.publisher = String(parsed.publisher);
       if (parsed.label) rec.label = String(parsed.label);
@@ -1206,6 +1237,7 @@
       upgradeCoverUrls,
       repairKomifloEnrichedMarks,
       repairPublisherLabelFields,
+      repairBooksCreatorPlaceholders,
       importCsvText,
       importJsonText,
       restoreShelves,

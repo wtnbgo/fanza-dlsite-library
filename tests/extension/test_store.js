@@ -427,6 +427,70 @@ test("applyEnrichResult: Komiflo は出版社・レーベルが欠ければ試�
   assert.equal(w.label, "レーベル");
 });
 
+test("applyEnrichResult: ブックスの著者は空欄の場合だけ詳細の作家で埋める", async () => {
+  const store = newStore();
+  await store.importRows([
+    { source: "fanza_books", work_id: "b0000000011", title: "著者なし", creator: "", category: "", purchase_date: "" },
+    { source: "fanza_books", work_id: "b0000000012", title: "著者あり", creator: "既存の著者", category: "", purchase_date: "" },
+    { source: "fanza_doujin", work_id: "d_000001", title: "同人", creator: "", category: "コミック", purchase_date: "" },
+  ]);
+  // 空欄のブックスは埋まる
+  const emptyKey = model.workKey("fanza_books", "b0000000011");
+  await store.applyEnrichResult(emptyKey, { creator: "詳細ページの作家" });
+  assert.equal((await store.getWork(emptyKey)).creator, "詳細ページの作家");
+  // 既存の著者は上書きしない
+  const filledKey = model.workKey("fanza_books", "b0000000012");
+  await store.applyEnrichResult(filledKey, { creator: "別の作家" });
+  assert.equal((await store.getWork(filledKey)).creator, "既存の著者");
+  // ブックス以外には適用しない
+  const doujinKey = model.workKey("fanza_doujin", "d_000001");
+  await store.applyEnrichResult(doujinKey, { creator: "誰か" });
+  assert.equal((await store.getWork(doujinKey)).creator, "");
+});
+
+test("repairBooksCreatorPlaceholders: 販売終了 / ---- の著者を空欄に戻す (冪等)", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  const seed = async (source, workId, creator) => {
+    await backend.put("works", {
+      key: model.workKey(source, workId),
+      source,
+      work_id: workId,
+      title: "タイトル " + workId,
+      creator,
+      category: "",
+      purchase_date: null,
+      cover_url: "",
+      detail_url: "",
+      release_date: null,
+      meta_tags: [],
+      extra: {},
+      enriched_at: null,
+      read_status: "未読",
+      note: "",
+      publisher: "",
+      label: "",
+    });
+  };
+  await seed("fanza_books", "b1", "販売終了");
+  await seed("fanza_books", "b2", "----");
+  await seed("fanza_books", "b3", "実在の著者");
+  await seed("fanza_books", "b4", "");
+  // ブックス以外は著者が同じ文言でも対象にしない
+  await seed("fanza_doujin", "d_1", "販売終了");
+
+  const r1 = await store.repairBooksCreatorPlaceholders();
+  assert.equal(r1.updated, 2);
+  assert.equal((await store.getWork(model.workKey("fanza_books", "b1"))).creator, "");
+  assert.equal((await store.getWork(model.workKey("fanza_books", "b2"))).creator, "");
+  assert.equal((await store.getWork(model.workKey("fanza_books", "b3"))).creator, "実在の著者");
+  assert.equal((await store.getWork(model.workKey("fanza_doujin", "d_1"))).creator, "販売終了");
+
+  // 冪等: 2回目は変更なし
+  const r2 = await store.repairBooksCreatorPlaceholders();
+  assert.equal(r2.updated, 0);
+});
+
 test("repairPublisherLabelFields: extra の値を基本情報へ引き上げる (冪等)", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);

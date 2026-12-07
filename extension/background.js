@@ -162,6 +162,40 @@ chrome.runtime.onStartup.addListener(() => {
 });
 runPublisherLabelRepair();
 
+/*
+ * ブックスの著者欄の誤記録修復 (「販売終了」「----」が著者として
+ * 記録された行を空欄に戻す)。他の修復パスと同じタイミング
+ * (インストール/更新時・ブラウザ起動時・ワーカー起動時) に
+ * 走らせる。冪等 (ワーカーの寿命内では1回だけ実行)。
+ */
+let booksCreatorRepairPromise = null;
+function runBooksCreatorRepair() {
+  if (!booksCreatorRepairPromise) {
+    booksCreatorRepairPromise = (async () => {
+      try {
+        const store = await getStore();
+        const r = await store.repairBooksCreatorPlaceholders();
+        if (r.updated > 0) {
+          console.info(
+            "[lc-books] 著者欄の誤記録 (販売終了 / ----) を空欄に戻しました: " + r.updated + "件"
+          );
+        }
+      } catch (e) {
+        console.error("[lc-books]", e);
+      }
+    })();
+  }
+  return booksCreatorRepairPromise;
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  runBooksCreatorRepair();
+});
+chrome.runtime.onStartup.addListener(() => {
+  runBooksCreatorRepair();
+});
+runBooksCreatorRepair();
+
 /* ---- 「開いて収集」ジョブランナー ----
  *
  * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、

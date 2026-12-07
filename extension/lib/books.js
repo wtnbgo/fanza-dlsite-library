@@ -190,7 +190,7 @@
    *
    * 読み飛ばすもの:
    * - タイトルと完全一致するテキスト
-   * - バッジ類 (現時点で実地確認できているのは「完結」のみ。
+   * - バッジ・状態表示と著者なしプレースホルダ (下記 CREATOR_SKIP_TEXTS。
    *   セットは最小限に保ち、増やすときは実地の表示で裏を取ること)
    * - リンクのテキスト (isLink のもの、および既知のリンク文言
    *   「購入済み最新巻のレビューを書く」「単行本一覧」)
@@ -199,7 +199,17 @@
    * 単行本」) 場合は、著者の要素が無いか並びが想定と違うという
    * ことなので、後続を推測で拾わず "" を返す。
    */
-  const CREATOR_BADGE_TEXTS = new Set(["完結"]);
+  /*
+   * 著者の位置に出る、著者ではない文言。
+   * - 「完結」: バッジ (実地確認済み)
+   * - 「販売終了」: 販売終了の作品では著者の位置にこの状態表示が出る
+   *   (2026-12-07 ユーザー実地報告)。状態表示を著者と誤認しないよう
+   *   読み飛ばす。後ろに本物の著者が続く場合はそちらを拾い、ジャンル行
+   *   が続く場合は著者なしとして "" になる
+   * - "----": 著者表示が無い作品のプレースホルダ (照合済みの正本
+   *   データで確認。例: b182asnw00207)
+   */
+  const CREATOR_SKIP_TEXTS = new Set(["完結", "販売終了", "----"]);
   const CREATOR_GENRE_RE = /マンガ|単行本|小説/;
 
   function normaliseLeafText(text) {
@@ -213,7 +223,7 @@
       const text = normaliseLeafText(isObj ? entry.text : entry);
       if (!text) continue;
       if (titleText && text === titleText) continue;
-      if (CREATOR_BADGE_TEXTS.has(text)) continue;
+      if (CREATOR_SKIP_TEXTS.has(text)) continue;
       if (isObj && entry.isLink) continue;
       if (text === "単行本一覧" || text.includes("レビューを書く")) continue;
       if (CREATOR_GENRE_RE.test(text)) return "";

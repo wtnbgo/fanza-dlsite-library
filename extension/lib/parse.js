@@ -240,6 +240,14 @@
       ("レーベル" in info && textOf(info["レーベル"])) ||
       "";
     if (labelText) result.label = labelText;
+    // 「作家」は著者 (creator) として返す。本棚カードでは著者の位置に
+    // 状態表示 (販売終了) やプレースホルダ (----) が出て著者が取れない
+    // 作品があるため、その補完に使う (適用側はブックスの著者が空欄の
+    // 場合だけ埋める。同人の種別と同様、ブックスのみの扱い)。
+    if ("作家" in info) {
+      const creator = textOf(info["作家"]);
+      if (creator) result.creator = creator;
+    }
     return result;
   }
 

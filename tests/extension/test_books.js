@@ -234,6 +234,44 @@ test("creatorFromLeafTexts: 候補が無ければ空文字", () => {
   );
 });
 
+test("creatorFromLeafTexts: 販売終了カードでは状態表示を読み飛ばして著者を拾う", () => {
+  // 販売終了の作品では著者の位置に「販売終了」の状態表示が出る
+  // (2026-12-07 ユーザー実地報告)。後ろに本物の著者が続けば拾う
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "販売終了", isLink: false },
+    { text: "著者名", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "著者名");
+});
+
+test("creatorFromLeafTexts: 販売終了で著者が続かなければ空にする", () => {
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "販売終了", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "");
+});
+
+test("creatorFromLeafTexts: 著者なしプレースホルダ ---- は著者にしない", () => {
+  // 著者表示が無い作品では著者の位置に "----" が出る
+  // (照合済みの正本データで確認。例: b182asnw00207)
+  const entries = [
+    { text: "タイトル", isLink: true },
+    { text: "----", isLink: false },
+    { text: "アダルトマンガ単行本", isLink: false },
+    { text: "購入済み最新巻のレビューを書く", isLink: true },
+    { text: "単行本一覧", isLink: true },
+  ];
+  assert.equal(B.creatorFromLeafTexts(entries, "タイトル"), "");
+});
+
 test("reviewCodeFromHref: レビュー作成リンクからコードを取り出す", () => {
   assert.equal(
     B.reviewCodeFromHref("https://book.dmm.co.jp/review/add/b915awnmg03127/"),

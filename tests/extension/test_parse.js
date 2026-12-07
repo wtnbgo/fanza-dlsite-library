@@ -65,6 +65,8 @@ test("books b915awnmg03127", (t) => {
   // 出版社・掲載誌レーベルは基本情報フィールドとして取れる
   assert.equal(result.publisher, "ワニマガジン社");
   assert.equal(result.label, "WANIMAGAZINE COMICS SPECIAL");
+  // 作家は著者 (creator) として取れる
+  assert.equal(result.creator, "角煮煮");
 });
 
 test("books: 出版社と掲載誌・レーベルを publisher / label として返す", () => {
@@ -78,6 +80,38 @@ test("books: 出版社と掲載誌・レーベルを publisher / label として
   const result = P.parseBooks(html);
   assert.equal(result.publisher, "テスト出版");
   assert.equal(result.label, "テストレーベル");
+});
+
+test("books: 作家を creator として返す", () => {
+  const html =
+    "<html><body><dl>" +
+    "<dt>作家</dt><dd>テスト作家</dd>" +
+    "<dt>ページ数</dt><dd>10ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2025/01/01 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseBooks(html);
+  assert.equal(result.creator, "テスト作家");
+});
+
+test("books: 作家の項目が無ければ creator は含まれない", () => {
+  const html =
+    "<html><body><dl>" +
+    "<dt>ページ数</dt><dd>10ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2025/01/01 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseBooks(html);
+  assert.ok(!("creator" in result));
+});
+
+test("doujin: 作家の項目があっても creator は返さない", () => {
+  const html =
+    "<html><body><dl>" +
+    "<dt>作家</dt><dd>テスト作家</dd>" +
+    "<dt>ページ数</dt><dd>87ページ</dd>" +
+    "<dt>配信開始日</dt><dd>2026/09/28 00:00</dd>" +
+    "</dl></body></html>";
+  const result = P.parseDoujin(html);
+  assert.ok(!("creator" in result));
 });
 
 /* ---- ブックス: ログイン済みページの購入日とカテゴリー ---- */
