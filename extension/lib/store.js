@@ -219,6 +219,29 @@
       return { added, updated, skipped };
     }
 
+    /*
+     * 既存レコードの表紙 URL を現在の sanitiseCoverUrl で正規化し直す
+     * 一回きりの修復パス。DMM 系 CDN のサイズサフィックス付き URL
+     * (一覧ページの小さいサムネイル) が保存されたままの行を、原寸の
+     * 表紙 URL に書き換える。冪等: 変更がある行だけを put し、表紙
+     * 以外の項目には触らない。正規化で null になる (許可リスト外に
+     * なった等) 場合は既存値を消さずそのまま残す。
+     * 戻り値: { scanned, updated }
+     */
+    async function upgradeCoverUrls() {
+      const works = await allWorks();
+      let updated = 0;
+      for (const w of works) {
+        if (!w.cover_url) continue;
+        const next = model.sanitiseCoverUrl(w.cover_url);
+        if (next && next !== w.cover_url) {
+          await backend.put("works", { ...w, cover_url: next });
+          updated += 1;
+        }
+      }
+      return { scanned: works.length, updated };
+    }
+
     async function restoreShelves(shelves) {
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
@@ -872,6 +895,7 @@
       recordSyncRun,
       listSyncRuns,
       importRows,
+      upgradeCoverUrls,
       importCsvText,
       importJsonText,
       restoreShelves,

@@ -680,3 +680,135 @@ test("表紙ホスト許可リスト: 公式 CDN 以外の表紙は空になる"
   const after = await store.getWork(model.workKey("komiflo", "12"));
   assert.equal(after.cover_url, "https://t.komiflo.com/cover.jpg");
 });
+
+test("表紙 URL のサイズサフィックス除去: DMM 系は原寸 URL になる", async () => {
+  // pl-100x75.jpg → pl.jpg (同人一覧のサムネイル形式)
+  assert.equal(
+    model.stripCoverSizeSuffix(
+      "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl-100x75.jpg"
+    ),
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl.jpg"
+  );
+  // pr-200x150.jpg → pr.jpg
+  assert.equal(
+    model.stripCoverSizeSuffix(
+      "https://pics.dmm.co.jp/digital/comic/d_1/d_1pr-200x150.jpg"
+    ),
+    "https://pics.dmm.co.jp/digital/comic/d_1/d_1pr.jpg"
+  );
+  // ebook-assets も対象
+  assert.equal(
+    model.stripCoverSizeSuffix(
+      "https://ebook-assets.dmm.co.jp/digital/e-book/b1/b1ps-120x90.jpg"
+    ),
+    "https://ebook-assets.dmm.co.jp/digital/e-book/b1/b1ps.jpg"
+  );
+  // サフィックス無しはそのまま
+  assert.equal(
+    model.stripCoverSizeSuffix("https://pics.dmm.co.jp/x.jpg"),
+    "https://pics.dmm.co.jp/x.jpg"
+  );
+  // DMM 系以外のホストは、サフィックスがあっても触らない
+  assert.equal(
+    model.stripCoverSizeSuffix("https://img.dlsite.jp/x-100x75.jpg"),
+    "https://img.dlsite.jp/x-100x75.jpg"
+  );
+  // クエリ文字列は保持する
+  assert.equal(
+    model.stripCoverSizeSuffix(
+      "https://pics.dmm.co.jp/a/b-100x75.jpg?foo=bar"
+    ),
+    "https://pics.dmm.co.jp/a/b.jpg?foo=bar"
+  );
+  // sanitiseCoverUrl 経由でも除去される (取り込み・適用の入口)
+  assert.equal(
+    model.sanitiseCoverUrl(
+      "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl-100x75.jpg"
+    ),
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl.jpg"
+  );
+  assert.equal(
+    model.sanitiseCoverUrl("https://img.dlsite.jp/x-100x75.jpg"),
+    "https://img.dlsite.jp/x-100x75.jpg"
+  );
+  // 取り込みレベル: サフィックス付きで取り込んでも原寸で保存される
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "fanza_doujin",
+      work_id: "d_818978",
+      title: "t",
+      cover_url:
+        "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl-100x75.jpg",
+    },
+  ]);
+  const work = await store.getWork(model.workKey("fanza_doujin", "d_818978"));
+  assert.equal(
+    work.cover_url,
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl.jpg"
+  );
+});
+
+test("upgradeCoverUrls: 保存済みの小さい表紙だけを原寸に書き換える", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  // 取り込み時の正規化を経ていない旧レコードを直接 seed する
+  const seed = async (source, workId, coverUrl, extra = {}) => {
+    await backend.put("works", {
+      key: model.workKey(source, workId),
+      source,
+      work_id: workId,
+      title: "タイトル " + workId,
+      creator: "",
+      category: "",
+      purchase_date: null,
+      cover_url: coverUrl,
+      detail_url: null,
+      read_status: "未読",
+      note: "メモ " + workId,
+      ...extra,
+    });
+  };
+  await seed(
+    "fanza_doujin",
+    "d_818978",
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl-100x75.jpg"
+  );
+  await seed(
+    "fanza_doujin",
+    "d_2",
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_2/d_2pl.jpg"
+  );
+  await seed("dlsite", "RJ1", "https://img.dlsite.jp/x-100x75.jpg");
+  await seed("fanza_books", "b1", null);
+
+  const r1 = await store.upgradeCoverUrls();
+  assert.equal(r1.scanned, 4);
+  assert.equal(r1.updated, 1);
+
+  const fixed = await store.getWork(model.workKey("fanza_doujin", "d_818978"));
+  assert.equal(
+    fixed.cover_url,
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_818978/d_818978pl.jpg"
+  );
+  // 表紙以外の項目は触らない
+  assert.equal(fixed.title, "タイトル d_818978");
+  assert.equal(fixed.note, "メモ d_818978");
+  assert.equal(fixed.read_status, "未読");
+
+  // サフィックス無し・他ホスト・null はそのまま
+  const plain = await store.getWork(model.workKey("fanza_doujin", "d_2"));
+  assert.equal(
+    plain.cover_url,
+    "https://doujin-assets.dmm.co.jp/digital/comic/d_2/d_2pl.jpg"
+  );
+  const dlsite = await store.getWork(model.workKey("dlsite", "RJ1"));
+  assert.equal(dlsite.cover_url, "https://img.dlsite.jp/x-100x75.jpg");
+  const noCover = await store.getWork(model.workKey("fanza_books", "b1"));
+  assert.equal(noCover.cover_url, null);
+
+  // 冪等: 2回目は変更なし
+  const r2 = await store.upgradeCoverUrls();
+  assert.equal(r2.scanned, 4);
+  assert.equal(r2.updated, 0);
+});

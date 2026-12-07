@@ -235,6 +235,39 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === enrich.ALARM_NAME) tick();
 });
 
+/*
+ * 既存レコードの表紙 URL 修復 (DMM 系 CDN のサイズサフィックス除去)。
+ * 正規化ルールが変わった拡張更新の直後にも行き渡るよう、インストール
+ * /更新時・ブラウザ起動時・ワーカー起動時に走らせる。冪等で、変更の
+ * ある行だけを書き換えるため繰り返し呼んでよい (ワーカーの寿命内
+ * では1回だけ実行する)。
+ */
+let coverUpgradePromise = null;
+function runCoverUpgrade() {
+  if (!coverUpgradePromise) {
+    coverUpgradePromise = (async () => {
+      try {
+        const store = await getStore();
+        const r = await store.upgradeCoverUrls();
+        if (r.updated > 0) {
+          console.info("[lc-cover] 表紙 URL を原寸化しました: " + r.updated + "件");
+        }
+      } catch (e) {
+        console.error("[lc-cover]", e);
+      }
+    })();
+  }
+  return coverUpgradePromise;
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  runCoverUpgrade();
+});
+chrome.runtime.onStartup.addListener(() => {
+  runCoverUpgrade();
+});
+runCoverUpgrade();
+
 /* ---- 「開いて収集」ジョブランナー ----
  *
  * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、

@@ -161,6 +161,36 @@ const COVER_HOSTS = new Set([
 "t.komiflo.com",
 ]);
 
+/*
+ * DMM 系 CDN の画像 URL には、一覧ページの <img> 用にサイズ指定
+ * サフィックス (例: .../d_818978pl-100x75.jpg) が付くことがある。
+ * サフィックスを外した URL が詳細ページで使われる原寸の表紙で、
+ * サフィックス付きのまま保存するとアプリのグリッドで粗く表示
+ * されてしまう (2026-12-07 実地確認: -100x75 を外すと 560px 幅の
+ * pl.jpg が返る)。DMM 系ホストのパス末尾にある -{W}x{H} だけを
+ * 取り除き、他ホストやサフィックス無しの URL はそのまま返す。
+ */
+const DMM_COVER_HOSTS = new Set([
+"pics.dmm.co.jp",
+"ebook-assets.dmm.co.jp",
+"doujin-assets.dmm.co.jp",
+]);
+const COVER_SIZE_SUFFIX_RE = /-\d+x\d+(?=\.[a-z0-9]+$)/i;
+
+function stripCoverSizeSuffix(url) {
+if (!url) return url;
+let parsed;
+try {
+parsed = new URL(String(url));
+} catch (e) {
+return url;
+}
+if (!DMM_COVER_HOSTS.has(parsed.host)) return url;
+if (!COVER_SIZE_SUFFIX_RE.test(parsed.pathname)) return url;
+parsed.pathname = parsed.pathname.replace(COVER_SIZE_SUFFIX_RE, "");
+return parsed.toString();
+}
+
 function sanitiseCoverUrl(url) {
 const cleaned = sanitiseUrl(url);
 if (!cleaned) return null;
@@ -170,7 +200,8 @@ host = new URL(cleaned).host;
 } catch (e) {
 return null;
 }
-return COVER_HOSTS.has(host) ? cleaned : null;
+if (!COVER_HOSTS.has(host)) return null;
+return stripCoverSizeSuffix(cleaned);
 }
 
 function splitTags(value) {
@@ -523,6 +554,7 @@ MAX_TAGS,
 MAX_EXTRA_KEYS,
 COVER_HOSTS,
 sanitiseCoverUrl,
+stripCoverSizeSuffix,
 workKey,
 normaliseWorkId,
 nowIso,
