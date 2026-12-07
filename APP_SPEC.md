@@ -28,7 +28,7 @@ FANZAブックス / FANZA同人 / DLsite / Komiflo の購入作品を1つの蔵�
   `series`, `release_date`, `page_count` 等、ソースごとに取れる項目。
   あわせて `publisher`（出版社）と `label`（レーベル）を基本情報
   フィールドとして保持する（ブックス・Komiflo で取れる。詳細画面の
-  基本情報に表示し、キーワード検索の対象にする）
+  基本情報に表示し、キーワード検索と専用の絞り込み条件の対象にする）
 - 拡張収集の管理用: `enriched_at`（未収集は空）
 
 ### ソース別の項目可用性（重要）
@@ -53,7 +53,9 @@ FANZAブックス / FANZA同人 / DLsite / Komiflo の購入作品を1つの蔵�
   タイトルが含まれることがあるが、それらは取り込まない。
 - **Komiflo の詳細ページは SPA 描画 + bot 保護のため、fetch では読めない。**
   詳細収集は全ソース共通のタブ順次遷移方式で行い、ワーカーがタブを
-  購入一覧で温めてから作品ページへ順に遷移させ、描画済みページ上の
+  1つ開いて作品ページへ順に直接遷移させ（事前に購入一覧で温めることは
+  しない。サイト側のエラーページに落ちた作品だけ、購入一覧で温めて
+  1回だけ再試行する）、描画済みページ上の
   コンテンツスクリプトが収集する。取れる項目は `release_date`
   （配信開始日）、`page_count`、`meta_tags`（ジャンルタグ）、
   `publisher`（出版社名）、`label`（レーベル）、`extra`（種類・
@@ -122,7 +124,7 @@ Space のアクションとして以下を公開する（名前は小文字化�
 | `exportlibrary` | 全データをエクスポートする（バックアップ・照合用） |
 | `findduplicates` | 重複所蔵候補を返す |
 | `createshelf` | 選択した作品から本棚を作成する |
-| `createShelfFromFilter` | 現在の絞り込み条件に一致する全件から本棚を作成する |
+| `createshelffromfilter` | 現在の絞り込み条件に一致する全件から本棚を作成する |
 | `listshelves` | 本棚一覧を返す |
 | `addworkstoshelf` | 本棚へ作品を追加する |
 | `removeworkfromshelf` | 本棚から作品を除去する |
@@ -135,7 +137,8 @@ Space のアクションとして以下を公開する（名前は小文字化�
 | `requestenrichment` | 拡張メタ収集の依頼を記録する |
 | `refreshlibrary` | 再取得依頼を記録する |
 | `listsyncruns` | 取得・投入の実行履歴を返す |
-| `listTaxonomy` | タグ一覧・作者一覧（件数つき）を返す |
+| `listtaxonomy` | タグ一覧・作者一覧（件数つき）を返す |
+| `mergeworks` | 同一ソース内で重複した作品レコードを1件に統合する（別ソース間は不可） |
 
 なお `refreshlibrary` と `requestenrichment` は、Space 版の単体収集
 経路 (エージェントが依頼を履行する方式) として引き続きサポートする。
