@@ -622,6 +622,25 @@
       };
     }
 
+    /*
+     * Komiflo の詳細未収集の作品一覧 (作品ページ収集ジョブ用)。
+     * Komiflo の詳細はバックグラウンド fetch では取れないため、
+     * ジョブランナーがタブで作品ページを開いて収集する。その対象を
+     * 実効日 (購入日 ?? 取り込み日) の新しい順に最大 limit 件返す。
+     */
+    async function listKomifloPendingDetails(limit = 60) {
+      const works = await allWorks();
+      const pending = works.filter(
+        (w) => w.source === "komiflo" && !w.enriched_at && w.detail_url
+      );
+      const sorted = model.sortWorks(pending, "purchase_date", "desc");
+      return sorted.slice(0, Math.max(0, limit)).map((w) => ({
+        work_id: w.work_id,
+        title: w.title,
+        detail_url: w.detail_url,
+      }));
+    }
+
     async function enrichQueueStats() {
       const works = await allWorks();
       const attempts = await backend.getAll("enrich_attempts");
@@ -661,6 +680,7 @@
       updateWork,
       applyEnrichment,
       applyReceiptDates,
+      listKomifloPendingDetails,
       nextEnrichWork,
       recordEnrichFailure,
       applyEnrichResult,

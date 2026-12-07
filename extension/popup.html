@@ -11,7 +11,7 @@
   .source .page { color: #6b7280; font-size: 12px; margin-bottom: 8px; word-break: break-all; }
   button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font-size: 13px; }
   button:disabled { background: #9ca3af; cursor: not-allowed; }
-  #status { margin-top: 10px; line-height: 1.5; }
+  #status { margin-top: 10px; line-height: 1.5; white-space: pre-line; }
   #last { margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 8px; line-height: 1.5; }
   .ok { color: #047857; }
   .ng { color: #b91c1c; }
@@ -24,46 +24,36 @@
   </p>
   <p class="note" id="overview"></p>
   <p class="note">
-    対象ページを開いた状態で「収集開始」を押してください。収集はページ側で進み、
-    完了すると CSV (library-&lt;source&gt;-日付.csv) のダウンロードと、
-    内蔵アプリへの取り込みが行われます。
-    進捗はページ右下の表示でも確認できます。
+    ボタンを押すと、対象ページを自動で開いて (開いていればそのタブで)
+    収集を開始します。対象サイトには普段どおりログインしておいてください。
+    収集はページ側で進み、完了すると CSV (library-&lt;source&gt;-日付.csv) の
+    ダウンロードと、内蔵アプリへの取り込みが行われます。
+    進捗はこの画面とページ右下の表示で確認できます。
+    ポップアップは閉じても構いません (開き直すと状態が表示されます)。
   </p>
 
-  <div class="source" id="src-fanza_books">
+  <div class="source">
     <div class="name">FANZAブックス</div>
     <div class="page">book.dmm.co.jp/shelf/</div>
-    <button data-source="fanza_books" disabled>収集開始</button>
+    <button data-run="fanza_books" type="button">FANZAブックス本棚を開いて収集</button>
   </div>
 
-  <div class="source" id="src-fanza_doujin">
+  <div class="source">
     <div class="name">FANZA同人</div>
     <div class="page">www.dmm.co.jp/dc/-/mylibrary/</div>
-    <button data-source="fanza_doujin" disabled>収集開始</button>
+    <button data-run="fanza_doujin" type="button">FANZA同人マイライブラリを開いて収集</button>
   </div>
 
-  <div class="source" id="src-dlsite">
+  <div class="source">
     <div class="name">DLsite Play</div>
     <div class="page">play.dlsite.com</div>
-    <button data-source="dlsite" disabled>収集開始</button>
+    <button data-run="dlsite" type="button">DLsite Play を開いて収集</button>
   </div>
 
-  <div class="source" id="src-komiflo">
-    <div class="name">Komiflo (購入一覧)</div>
-    <div class="page">store.komiflo.com/item/list/mycontents</div>
-    <button data-source="komiflo" disabled>収集開始</button>
-  </div>
-
-  <div class="source" id="src-komiflo_item">
-    <div class="name">Komiflo (この作品の詳細)</div>
-    <div class="page">store.komiflo.com/item/{作品ID} — 作品ページを開いた状態で押すと、その作品の詳細情報 (発売日・ページ数・タグ・表紙) を取り込みます</div>
-    <button data-source="komiflo_item" disabled>詳細を収集</button>
-  </div>
-
-  <div class="source" id="src-komiflo_receipt">
-    <div class="name">Komiflo (購入明細から購入日)</div>
-    <div class="page">auth.komiflo.com/settings/receipt/store — 注文ごとの明細を開き、タイトルと注文日を突き合わせて購入日を取り込みます</div>
-    <button data-source="komiflo_receipt" disabled>収集開始</button>
+  <div class="source">
+    <div class="name">Komiflo</div>
+    <div class="page">購入一覧 → 購入明細 (購入日) → 作品詳細 (未収集分、最大60件) を順に収集します。作品詳細は1件ずつタブを開いて収集し、終わると閉じます</div>
+    <button data-run="komiflo_bundle" type="button">Komiflo まとめて収集（一覧→購入日→作品詳細）</button>
   </div>
 
   <div id="status"></div>

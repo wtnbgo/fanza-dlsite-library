@@ -2,22 +2,14 @@
 /*
  * 統合蔵書コレクター — ポップアップ
  *
- * アクティブタブの URL からソースを判定し、対応する収集開始ボタンだけを
- * 有効化する。開始はコンテンツスクリプトへメッセージを送るだけ。
- * 進捗と結果はコンテンツスクリプトからの通知と chrome.storage で受け取る。
+ * 各ソースのボタンは「開いて収集」: サービスワーカーのジョブランナーに
+ * 開始を依頼すると、対象ページのタブを開く (既存があれば使う) ところから
+ * 収集までを自動で行う。Komiflo は一覧→購入明細→作品詳細の
+ * まとめて収集のみ。
+ * ジョブの状態は chrome.storage.local の lcJobStatus に記録されるため、
+ * ポップアップを開き直しても進捗・結果が分かる。ボタンの有効/無効は
+ * lcJobStatus.running に連動させる。
  */
-
-const SOURCE_MATCHERS = [
-  { source: "fanza_books", test: (u) => u.startsWith("https://book.dmm.co.jp/shelf") },
-  { source: "fanza_doujin", test: (u) => u.startsWith("https://www.dmm.co.jp/dc/-/mylibrary") },
-  { source: "dlsite", test: (u) => u.startsWith("https://play.dlsite.com/") },
-  { source: "komiflo_receipt", test: (u) => u.startsWith("https://auth.komiflo.com/settings/receipt/store") },
-  { source: "komiflo", test: (u) => u.startsWith("https://store.komiflo.com/item/list/mycontents") },
-  { source: "komiflo_item", test: (u) => /^https:\/\/store\.komiflo\.com\/item\/\d+/.test(u) },
-];
-
-let activeTabId = null;
-let activeSource = null;
 
 function setStatus(text) {
   document.getElementById("status").textContent = text || "";
@@ -58,6 +50,70 @@ async function showOverview() {
   }
 }
 
+function setRunButtonsEnabled(enabled) {
+  for (const btn of document.querySelectorAll("button[data-run]")) {
+    btn.disabled = !enabled;
+  }
+}
+
+// サービスワーカーが途中で終了すると running のまま古い状態が残る
+// ことがあるため、更新から時間が経った running は失効扱いにする
+// (バックグラウンド側のステップ上限 10分より少し長く取る)
+const JOB_STALE_MS = 11 * 60 * 1000;
+
+function renderJobStatus(st) {
+  if (!st) return;
+  const stale =
+    st.updatedAt &&
+    Date.now() - new Date(st.updatedAt).getTime() > JOB_STALE_MS;
+  if (st.running && !stale) {
+    setRunButtonsEnabled(false);
+    setStatus(
+      "実行中: " + (st.label || "収集") +
+      (st.step ? "\n工程: " + st.step : "") +
+      (st.message ? "\n" + st.message : "")
+    );
+  } else {
+    setRunButtonsEnabled(true);
+    if (st.message) {
+      setStatus(
+        (st.label ? st.label + ": " : "") + st.message +
+        (st.running && stale
+          ? "\n(このジョブは中断された可能性があります。必要なら再実行してください)"
+          : "")
+      );
+    }
+  }
+}
+
+async function startRun(kind) {
+  const msg =
+    kind === "komiflo_bundle"
+      ? { type: "LC_RUN_KOMIFLO_BUNDLE" }
+      : { type: "LC_RUN_SOURCE", source: kind };
+  setRunButtonsEnabled(false);
+  setStatus("収集を開始しています…");
+  let resp = null;
+  try {
+    resp = await chrome.runtime.sendMessage(msg);
+  } catch (e) {
+    /* 応答が無い場合は下で汎用メッセージを出す */
+  }
+  if (!resp || !resp.ok) {
+    setStatus(
+      (resp && resp.message) ||
+        "開始できませんでした。拡張機能を再読み込みしてから試してください。"
+    );
+    setRunButtonsEnabled(true);
+    return;
+  }
+  setStatus(
+    resp.message +
+      "。進捗はこの表示とページ右下の表示で確認できます。" +
+      "このポップアップは閉じても構いません。"
+  );
+}
+
 async function init() {
   const openBtn = document.getElementById("open-app");
   if (openBtn) {
@@ -65,60 +121,39 @@ async function init() {
       chrome.tabs.create({ url: chrome.runtime.getURL("app/library.html") });
     });
   }
+  for (const btn of document.querySelectorAll("button[data-run]")) {
+    btn.addEventListener("click", () => startRun(btn.getAttribute("data-run")));
+  }
   showOverview();
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  const tab = tabs && tabs[0];
-  if (tab) {
-    activeTabId = tab.id;
-    const url = tab.url || "";
-    for (const m of SOURCE_MATCHERS) {
-      if (m.test(url)) activeSource = m.source;
-    }
-  }
-  for (const btn of document.querySelectorAll("button[data-source]")) {
-    const source = btn.getAttribute("data-source");
-    if (source === activeSource) {
-      btn.disabled = false;
-      btn.addEventListener("click", () => startCollection(source));
-    }
-  }
-  if (!activeSource) {
-    setStatus("対象ページが開かれていません。FANZAブックス本棚 / FANZA同人マイライブラリ / DLsite Play / Komiflo 購入一覧・作品ページ・購入明細 のいずれかを開いてください。");
-  } else {
-    setStatus("対象ページを開いています。そのまま収集開始できます。");
-  }
   try {
-    const stored = await chrome.storage.local.get("lcLastResult");
-    if (stored && stored.lcLastResult) showResult(stored.lcLastResult);
+    const stored = await chrome.storage.local.get(["lcLastResult", "lcJobStatus"]);
+    if (stored.lcLastResult) showResult(stored.lcLastResult);
+    if (stored.lcJobStatus) {
+      renderJobStatus(stored.lcJobStatus);
+    } else {
+      setStatus("ボタンを押すと対象ページを開いて収集します。");
+    }
   } catch (e) {
     /* 前回結果が無ければ何もしない */
   }
 }
 
-async function startCollection(source) {
-  if (activeTabId == null) return;
-  for (const btn of document.querySelectorAll("button[data-source]")) btn.disabled = true;
-  setStatus("収集を開始しました。進捗はページ右下の表示で確認できます。このポップアップは閉じても構いません。");
-  try {
-    await chrome.tabs.sendMessage(activeTabId, { type: "LC_START", source });
-  } catch (e) {
-    setStatus("ページ側のスクリプトに接続できませんでした。ページを再読み込みしてから開き直してください。");
-    for (const btn of document.querySelectorAll("button[data-source]")) {
-      if (btn.getAttribute("data-source") === activeSource) btn.disabled = false;
-    }
-  }
-}
+// ジョブ状態と前回結果は storage 経由でも受け取る (ポップアップを
+// 開き直した直後や、他の画面で状態が変わった場合に追随する)
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.lcJobStatus) renderJobStatus(changes.lcJobStatus.newValue);
+  if (changes.lcLastResult) showResult(changes.lcLastResult.newValue);
+});
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg) return;
   if (msg.type === "LC_PROGRESS") {
     setStatus(msg.message || "");
   } else if (msg.type === "LC_DONE") {
+    // ボタンの有効/無効は lcJobStatus 側で管理する (まとめて収集の
+    // 途中の LC_DONE で早まって有効化しないため)
     showResult(msg.result);
-    setStatus("");
-    for (const btn of document.querySelectorAll("button[data-source]")) {
-      if (btn.getAttribute("data-source") === activeSource) btn.disabled = false;
-    }
   }
 });
 

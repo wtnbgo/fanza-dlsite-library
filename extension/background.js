@@ -181,6 +181,287 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === enrich.ALARM_NAME) tick();
 });
 
+/* ---- 「開いて収集」ジョブランナー ----
+ *
+ * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、
+ * 読み込み完了を待ってからコンテンツスクリプトへ LC_START を送り、
+ * コンテンツスクリプトが broadcast する LC_DONE (result.source で照合)
+ * を待って完了とする。同時に走るジョブは1つだけ。
+ * 状態は chrome.storage.local の lcJobStatus に記録するので、
+ * ポップアップを開き直しても進捗が分かる。
+ * 停止条件の考え方は従来どおり: 認証情報は入力しない、CAPTCHA は解かない。
+ * ログイン画面に落ちた場合はコンテンツスクリプト側が接続できない /
+ * LC_DONE で失敗を返すことでジョブが止まる。加えてステップごとの
+ * タイムアウトで、応答が無いまま固まることも防ぐ。
+ */
+
+const JOB_SOURCES = {
+  fanza_books: {
+    label: "FANZAブックス",
+    startUrl: "https://book.dmm.co.jp/shelf/",
+    urlPattern: "https://book.dmm.co.jp/shelf*",
+  },
+  fanza_doujin: {
+    label: "FANZA同人",
+    startUrl: "https://www.dmm.co.jp/dc/-/mylibrary/",
+    urlPattern: "https://www.dmm.co.jp/dc/-/mylibrary*",
+  },
+  dlsite: {
+    label: "DLsite Play",
+    startUrl: "https://play.dlsite.com/",
+    urlPattern: "https://play.dlsite.com/*",
+  },
+  komiflo: {
+    label: "Komiflo 購入一覧",
+    startUrl: "https://store.komiflo.com/item/list/mycontents",
+    urlPattern: "https://store.komiflo.com/item/list/mycontents*",
+  },
+  komiflo_receipt: {
+    label: "Komiflo 購入明細",
+    startUrl: "https://auth.komiflo.com/settings/receipt/store",
+    urlPattern: "https://auth.komiflo.com/settings/receipt/store*",
+  },
+};
+
+const CATALOG_STEP_TIMEOUT_MS = 10 * 60 * 1000; // 目録・明細ステップの上限
+const ITEM_STEP_TIMEOUT_MS = 2 * 60 * 1000; // 作品ページ1件の上限
+const TAB_LOAD_TIMEOUT_MS = 60 * 1000;
+const TAB_SETTLE_MS = 1500; // 読み込み完了後の描画待ち
+const START_RETRY_COUNT = 15; // コンテンツスクリプト未注入へのリトライ回数
+const JOB_STATUS_STALE_MS = 11 * 60 * 1000; // これより古い running は失効扱い
+
+let jobRunning = false;
+const doneWaiters = new Map(); // source -> { resolve, timer }
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// コンテンツスクリプトの LC_DONE を、待機中のステップへ振り分ける
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg && msg.type === "LC_DONE" && msg.result && msg.result.source) {
+    const waiter = doneWaiters.get(msg.result.source);
+    if (waiter) {
+      doneWaiters.delete(msg.result.source);
+      clearTimeout(waiter.timer);
+      waiter.resolve(msg.result);
+    }
+  }
+});
+
+function waitForDone(source, timeoutMs, label) {
+  const prev = doneWaiters.get(source);
+  if (prev) {
+    clearTimeout(prev.timer);
+    prev.reject(namedError("StepError", label + " の待機が新しい待機に置き換わりました"));
+  }
+  let waiter;
+  const promise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      doneWaiters.delete(source);
+      reject(
+        namedError(
+          "StepError",
+          label + " の収集がタイムアウトしました (制限時間内に完了しませんでした)。" +
+            "タブの表示を確認してください"
+        )
+      );
+    }, timeoutMs);
+    waiter = { resolve, reject, timer };
+  });
+  // 呼び出し側が await する前に reject されても未処理 rejection にしない
+  promise.catch(() => {});
+  doneWaiters.set(source, waiter);
+  return promise;
+}
+
+async function setJobStatus(patch) {
+  let cur = {};
+  try {
+    const stored = await chrome.storage.local.get("lcJobStatus");
+    cur = stored.lcJobStatus || {};
+  } catch (e) {
+    /* 読めなくてもジョブ自体は続ける */
+  }
+  const next = { ...cur, ...patch, updatedAt: model.nowIso() };
+  try {
+    await chrome.storage.local.set({ lcJobStatus: next });
+  } catch (e) {
+    /* 書けなくてもジョブ自体は続ける */
+  }
+  return next;
+}
+
+// サービスワーカー再起動直後など、メモリ上のフラグだけでは判定できない
+// 場合に備え、保存済みステータスの鮮度も見る
+async function jobBusy() {
+  if (jobRunning) return true;
+  try {
+    const stored = await chrome.storage.local.get("lcJobStatus");
+    const st = stored.lcJobStatus;
+    if (st && st.running && st.updatedAt) {
+      const age = Date.now() - new Date(st.updatedAt).getTime();
+      if (age >= 0 && age < JOB_STATUS_STALE_MS) return true;
+    }
+  } catch (e) {
+    /* 読めなければメモリ上の状態だけで判定する */
+  }
+  return false;
+}
+
+// 同期的にチェックして確保する (メッセージ処理の合間に割り込まれない)
+function tryBeginJob() {
+  if (jobRunning) return false;
+  jobRunning = true;
+  return true;
+}
+
+async function runJob(label, body) {
+  await setJobStatus({
+    running: true,
+    label,
+    step: "",
+    message: label + " を開始しました",
+  });
+  try {
+    const summary = await body();
+    await setJobStatus({ running: false, step: "", message: summary });
+  } catch (e) {
+    const message = (e && e.message) || String(e);
+    await setJobStatus({
+      running: false,
+      step: "",
+      message: "中止しました: " + message,
+    });
+  } finally {
+    jobRunning = false;
+  }
+}
+
+async function waitForTabComplete(tabId) {
+  let tab = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch (e) {
+    /* 取得できなければ onUpdated で待つ */
+  }
+  if (tab && tab.status === "complete") return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(namedError("StepError", "ページの読み込みがタイムアウトしました"));
+    }, TAB_LOAD_TIMEOUT_MS);
+    function listener(id, info) {
+      if (id === tabId && info.status === "complete") {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    }
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function findOrCreateTab(spec) {
+  const tabs = await chrome.tabs.query({ url: spec.urlPattern });
+  if (tabs && tabs.length) return tabs[0];
+  return chrome.tabs.create({ url: spec.startUrl, active: true });
+}
+
+// コンテンツスクリプトの注入が終わっていない間は少し待って送り直す
+async function sendStart(tabId, source, label) {
+  let lastError = null;
+  for (let i = 0; i < START_RETRY_COUNT; i++) {
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: "LC_START", source });
+      return;
+    } catch (e) {
+      lastError = e;
+      await sleepMs(1000);
+    }
+  }
+  throw namedError(
+    "StepError",
+    label + " のページ側スクリプトに接続できませんでした。" +
+      "ログイン画面が表示されている場合は、先にブラウザでログインしてから再実行してください。" +
+      (lastError ? " (" + lastError.message + ")" : "")
+  );
+}
+
+// 目録・明細系の1ステップ: タブを開く (既存があれば使う) → LC_START → LC_DONE 待ち
+async function runCatalogStep(source, stepLabel) {
+  const spec = JOB_SOURCES[source];
+  await setJobStatus({ step: stepLabel, message: spec.label + " のページを開いています…" });
+  const tab = await findOrCreateTab(spec);
+  await waitForTabComplete(tab.id);
+  await sleepMs(TAB_SETTLE_MS);
+  const done = waitForDone(source, CATALOG_STEP_TIMEOUT_MS, spec.label);
+  await sendStart(tab.id, source, spec.label);
+  await setJobStatus({ step: stepLabel, message: spec.label + " を収集中…" });
+  const result = await done;
+  if (!result.ok) {
+    throw namedError("StepError", result.summary || spec.label + " の収集が失敗しました");
+  }
+  return result;
+}
+
+// Komiflo 作品ページ1件: 専用タブを開いて収集し、終わったら閉じる
+async function runKomifloItemStep(item) {
+  const label = "Komiflo 作品詳細 (" + item.work_id + ")";
+  const tab = await chrome.tabs.create({ url: item.detail_url, active: true });
+  try {
+    await waitForTabComplete(tab.id);
+    await sleepMs(TAB_SETTLE_MS);
+    const done = waitForDone("komiflo_item", ITEM_STEP_TIMEOUT_MS, label);
+    await sendStart(tab.id, "komiflo_item", label);
+    const result = await done;
+    if (!result.ok) {
+      throw namedError("StepError", result.summary || label + " の収集が失敗しました");
+    }
+    return result;
+  } finally {
+    // タイムアウト時もタブを閉じる (残ったスクリプトの遅延 LC_DONE を防ぐ)
+    try {
+      await chrome.tabs.remove(tab.id);
+    } catch (e) {
+      /* 既に閉じられている場合は何もしない */
+    }
+  }
+}
+
+function startSourceJob(source) {
+  const spec = JOB_SOURCES[source];
+  runJob(spec.label + " の収集", async () => {
+    const result = await runCatalogStep(source, spec.label);
+    return result.summary;
+  });
+}
+
+function startKomifloBundle() {
+  runJob("Komiflo まとめて収集", async () => {
+    await runCatalogStep("komiflo", "購入一覧 (1/3)");
+    await runCatalogStep("komiflo_receipt", "購入明細 (2/3)");
+    const store = await getStore();
+    const items = await store.listKomifloPendingDetails(60);
+    let doneCount = 0;
+    for (const item of items) {
+      await setJobStatus({
+        step: "作品詳細 (3/3)",
+        message:
+          "作品詳細 " + (doneCount + 1) + "/" + items.length +
+          ": 「" + item.title + "」",
+      });
+      await runKomifloItemStep(item);
+      doneCount += 1;
+    }
+    return (
+      "Komiflo まとめて収集が完了しました (購入一覧・購入明細を取り込み、" +
+      "作品詳細 " + doneCount + " 件を収集しました" +
+      (items.length === 0 ? "。詳細の未収集はありませんでした" : "") + ")。"
+    );
+  });
+}
+
 /* ---- メッセージ ---- */
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -253,6 +534,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "LC_ENRICH_RUN_NOW") {
     tick().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === "LC_RUN_SOURCE") {
+    // ポップアップの「開いて収集」。応答は開始可否のみで、
+    // ジョブ本体はバックグラウンドで進む (進捗は lcJobStatus)
+    (async () => {
+      const source = msg.source;
+      if (!JOB_SOURCES[source] || source === "komiflo_receipt") {
+        sendResponse({ ok: false, message: "不明なソースです: " + source });
+        return;
+      }
+      if ((await jobBusy()) || !tryBeginJob()) {
+        sendResponse({ ok: false, message: "別の収集が実行中です" });
+        return;
+      }
+      startSourceJob(source);
+      sendResponse({
+        ok: true,
+        message: JOB_SOURCES[source].label + " の収集を開始しました",
+      });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
+    return true;
+  }
+
+  if (msg.type === "LC_RUN_KOMIFLO_BUNDLE") {
+    (async () => {
+      if ((await jobBusy()) || !tryBeginJob()) {
+        sendResponse({ ok: false, message: "別の収集が実行中です" });
+        return;
+      }
+      startKomifloBundle();
+      sendResponse({ ok: true, message: "Komiflo まとめて収集を開始しました" });
+    })().catch((e) =>
+      sendResponse({ ok: false, message: String((e && e.message) || e) })
+    );
     return true;
   }
 });

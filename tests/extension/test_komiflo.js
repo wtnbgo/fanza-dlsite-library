@@ -215,6 +215,64 @@ test("作品ページ収集の適用: extra・表紙・発売日・タグが入�
   assert.equal(exported.works[0].extra["出版社名"], "出版社");
 });
 
+test("listKomifloPendingDetails: 未収集の komiflo 作品だけを上限つきで返す", async () => {
+  const store = newStore();
+  await store.importRows([
+    {
+      source: "komiflo",
+      work_id: "1",
+      title: "未収集A",
+      purchase_date: "2024-01-01",
+      detail_url: "https://store.komiflo.com/item/1",
+    },
+    {
+      source: "komiflo",
+      work_id: "2",
+      title: "未収集B",
+      purchase_date: "2025-01-01",
+      detail_url: "https://store.komiflo.com/item/2",
+    },
+    {
+      source: "komiflo",
+      work_id: "3",
+      title: "収集済み",
+      purchase_date: "2026-01-01",
+      detail_url: "https://store.komiflo.com/item/3",
+    },
+    {
+      source: "komiflo",
+      work_id: "4",
+      title: "詳細URLなし",
+      purchase_date: "2026-06-01",
+      detail_url: "",
+    },
+    {
+      source: "dlsite",
+      work_id: "RJ1",
+      title: "他ソース",
+      detail_url: "https://www.dlsite.com/example",
+    },
+  ]);
+  await store.applyEnrichment(
+    [{ source: "komiflo", work_id: "3", release_date: "2026-01-02" }],
+    "テスト"
+  );
+  const all = await store.listKomifloPendingDetails(60);
+  // 収集済み・詳細URLなし・他ソースは対象外。並びは実効日の新しい順
+  assert.deepEqual(
+    all.map((x) => x.work_id),
+    ["2", "1"]
+  );
+  assert.deepEqual(all[0], {
+    work_id: "2",
+    title: "未収集B",
+    detail_url: "https://store.komiflo.com/item/2",
+  });
+  const capped = await store.listKomifloPendingDetails(1);
+  assert.equal(capped.length, 1);
+  assert.equal(capped[0].work_id, "2");
+});
+
 test("normaliseRow: extra は文字列の組だけ通す", () => {
   const row = model.normaliseRow({
     source: "komiflo",
