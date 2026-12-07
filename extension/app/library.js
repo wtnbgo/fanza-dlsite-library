@@ -27,6 +27,7 @@ const state = {
   shelfId: null,
   shelfView: "manage", // 本棚詳細の表示: "manage" (管理表示) / "shelf" (本棚表示)
   shelves: [],
+  taxonomy: null, // 直近に取得したタグ集計 (一覧のタグ追加候補に使う)
 };
 
 // タグ画面での複数選択 (自分のタグ・公式タグをまたいで保持する)
@@ -223,6 +224,8 @@ async function buildFilterOptions() {
   // 本棚フィルタで検索本棚を選んだ場合は、その条件を適用する
   // (送信ハンドラが種別を見て分岐できるよう一覧を保持しておく)
   state.shelves = shelves;
+  // タグ集計は一覧のタグバー (追加候補) でも使うので保持しておく
+  state.taxonomy = tax;
   setSelectOptions(
     $("f-shelf"),
     shelves.map((s) => ({
@@ -385,24 +388,31 @@ function updateSelCount() {
 }
 
 /*
- * 複数選択タグが有効なとき、一覧の上部に選択中タグのバーを出す。
- * チップのクリックでそのタグだけを外し、「すべてクリア」で
- * タグ選択ごと解除する (フォームの「条件をクリア」でも解除される)。
+ * 一覧のタグ絞り込みバー (常時表示)。選択中タグを種別 (自分のタグ /
+ * 公式タグ) ごとに分けてチップで示し、チップのクリックでそのタグ
+ * だけを外す。各種別には追加用のセレクトも置き、一覧画面のまま
+ * タグを足せる (候補は既存タグから選択済みを除いて出す)。
+ * 「タグ選択をすべてクリア」でタグ選択ごと解除する (フォームの
+ * 「条件をクリア」でも解除される)。付け外しはタグ画面の選択
+ * (tagSelection) にも反映し、どちらの画面で選んでも同じ選択になる。
  */
 function renderActiveTagBar() {
   const bar = $("active-tags");
   bar.innerHTML = "";
+  bar.hidden = false;
+  const tax = state.taxonomy || { user_tags: [], meta_tags: [] };
   const groups = [
-    ["自分のタグ", state.filters.user_tags, "user_tags"],
-    ["公式タグ", state.filters.meta_tags, "meta_tags"],
+    ["自分のタグ", state.filters.user_tags, "user_tags", tax.user_tags, tagSelection.user],
+    ["公式タグ", state.filters.meta_tags, "meta_tags", tax.meta_tags, tagSelection.meta],
   ];
   const any = groups.some(([, tags]) => Array.isArray(tags) && tags.length);
-  bar.hidden = !any;
-  if (!any) return;
-  bar.appendChild(el("span", { class: "note" }, "タグで絞り込み中 (すべて含む作品):"));
-  for (const [label, tags, key] of groups) {
-    for (const tag of tags || []) {
-      bar.appendChild(
+  bar.appendChild(el("span", { class: "note" }, "タグで絞り込み (すべて含む作品):"));
+  for (const [label, tags, key, allTags, selSet] of groups) {
+    const selected = Array.isArray(tags) ? tags : [];
+    const group = el("span", { class: "tag-group" });
+    group.appendChild(el("span", { class: "tag-kind" }, label));
+    for (const tag of selected) {
+      group.appendChild(
         el(
           "button",
           {
@@ -411,6 +421,7 @@ function renderActiveTagBar() {
             title: label + "「" + tag + "」を外す",
             onclick: () => {
               state.filters[key] = state.filters[key].filter((t) => t !== tag);
+              selSet.delete(tag);
               state.page = 1;
               savePrefs();
               renderList();
@@ -420,24 +431,75 @@ function renderActiveTagBar() {
         )
       );
     }
+    group.appendChild(tagAdder(label, key, allTags || [], selected, selSet));
+    bar.appendChild(group);
   }
-  bar.appendChild(
-    el(
-      "button",
-      {
-        type: "button",
-        class: "btn sub",
-        onclick: () => {
-          state.filters.user_tags = [];
-          state.filters.meta_tags = [];
-          state.page = 1;
-          savePrefs();
-          renderList();
+  if (any) {
+    bar.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn sub",
+          onclick: () => {
+            state.filters.user_tags = [];
+            state.filters.meta_tags = [];
+            tagSelection.user.clear();
+            tagSelection.meta.clear();
+            state.page = 1;
+            savePrefs();
+            renderList();
+          },
         },
+        "タグ選択をすべてクリア"
+      )
+    );
+  }
+}
+
+/*
+ * タグ追加コントロール (セレクト + 「追加」ボタン)。候補はその種別の
+ * 既存タグ (件数つき) から選択済みを除いたもの。タグが1件も無い種別や
+ * すべて選択済みの種別では、プレースホルダに理由を示して無効化する。
+ */
+function tagAdder(label, key, allTags, selected, selSet) {
+  const remaining = allTags.filter(([t]) => !selected.includes(t));
+  const wrap = el("span", { class: "tag-add" });
+  const select = el("select", { title: label + "を追加" });
+  if (!allTags.length) {
+    select.appendChild(el("option", { value: "" }, label + "はありません"));
+    select.disabled = true;
+  } else if (!remaining.length) {
+    select.appendChild(el("option", { value: "" }, "すべて選択済み"));
+    select.disabled = true;
+  } else {
+    select.appendChild(el("option", { value: "" }, label + "を選ぶ"));
+    for (const [tag, count] of remaining) {
+      select.appendChild(el("option", { value: tag }, tag + " (" + count + ")"));
+    }
+  }
+  const btn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn sub",
+      disabled: select.disabled ? true : null,
+      onclick: () => {
+        const tag = select.value;
+        if (!tag) return;
+        const cur = Array.isArray(state.filters[key]) ? state.filters[key] : [];
+        if (!cur.includes(tag)) state.filters[key] = [...cur, tag];
+        selSet.add(tag);
+        state.page = 1;
+        savePrefs();
+        renderList();
       },
-      "タグ選択をすべてクリア"
-    )
+    },
+    "追加"
   );
+  wrap.appendChild(select);
+  wrap.appendChild(btn);
+  return wrap;
 }
 
 async function renderList() {
@@ -1801,6 +1863,9 @@ function initListActions() {
   });
   $("f-clear").addEventListener("click", () => {
     state.filters = model.emptyFilters();
+    // タグ画面側の選択も同じ選択として扱うので一緒に解除する
+    tagSelection.user.clear();
+    tagSelection.meta.clear();
     state.page = 1;
     savePrefs();
     renderList();

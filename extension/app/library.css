@@ -124,10 +124,18 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
 .tag-chip.selected .cnt { color: #dbeafe; }
 .tag-actions { display: flex; gap: 10px; align-items: center; margin: 4px 0 10px; }
 .tag-actions .btn:disabled { opacity: .45; cursor: default; }
-/* 一覧側で有効なタグ選択を表示するバー */
-.active-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+/* 一覧のタグ絞り込みバー (選択中タグの表示 + 種別ごとの追加) */
+.active-tags { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-top: 10px; }
 .active-tags[hidden] { display: none; }
 .active-tags .tag-chip { background: #2563eb; border-color: #2563eb; color: #fff; }
+.active-tags .tag-group { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.active-tags .tag-kind { font-size: 12.5px; font-weight: 700; color: #374151; }
+.active-tags .tag-add { display: inline-flex; gap: 6px; align-items: center; }
+.active-tags .tag-add select {
+  font-size: 13px; padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px;
+  color: #1f2937; max-width: 220px;
+}
+.active-tags .tag-add select:disabled { color: #9ca3af; background: #f3f4f6; }
 /* 本棚表示 (本棚風): 表紙を棚板の上に並べる */
 .shelf-view-toggle { display: flex; gap: 6px; align-items: center; margin: 10px 0 4px; }
 .bookshelf { margin-top: 10px; }
