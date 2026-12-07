@@ -234,6 +234,117 @@ test("creatorFromLeafTexts: 候補が無ければ空文字", () => {
   );
 });
 
+test("reviewCodeFromHref: レビュー作成リンクからコードを取り出す", () => {
+  assert.equal(
+    B.reviewCodeFromHref("https://book.dmm.co.jp/review/add/b915awnmg03127/"),
+    "b915awnmg03127"
+  );
+  // 大文字混じりは小文字に統一する
+  assert.equal(
+    B.reviewCodeFromHref("/review/add/DMMMG_3790/"),
+    "dmmmg_3790"
+  );
+  // レビューリンクでないものは弾く
+  assert.equal(
+    B.reviewCodeFromHref("https://book.dmm.co.jp/product/6062308/b915awnmg03127/"),
+    null
+  );
+  assert.equal(B.reviewCodeFromHref(""), null);
+  assert.equal(B.reviewCodeFromHref(null), null);
+});
+
+test("pairOwnedWorks: レビューマーカーで所蔵を判定する", () => {
+  const products = [{ code: "b111aaa00001" }, { code: "b222bbb00002" }];
+  const hrefs = [
+    "https://book.dmm.co.jp/product/100/b111aaa00001/",
+    "https://book.dmm.co.jp/product/200/b222bbb00002/",
+    "https://book.dmm.co.jp/review/add/b111aaa00001/",
+  ];
+  const r = B.pairOwnedWorks(products, hrefs);
+  assert.deepEqual(r.ownedCodes, ["b111aaa00001"]);
+  assert.deepEqual(r.reviewCodes, ["b111aaa00001"]);
+  assert.deepEqual(r.tab3Codes, []);
+  assert.equal(r.counts.distinctCodes, 2);
+  assert.equal(r.counts.reviewMarkers, 1);
+  assert.equal(r.counts.tab3Markers, 0);
+  assert.equal(r.counts.ownedCodes, 1);
+  assert.equal(r.counts.fallback, false);
+});
+
+test("pairOwnedWorks: #tab3 マーカーは断片を除いてから解釈する", () => {
+  const products = [{ code: "b222bbb00002" }];
+  const hrefs = [
+    "https://book.dmm.co.jp/product/6062308/b222bbb00002/#tab3",
+  ];
+  const r = B.pairOwnedWorks(products, hrefs);
+  assert.deepEqual(r.ownedCodes, ["b222bbb00002"]);
+  assert.deepEqual(r.tab3Codes, ["b222bbb00002"]);
+  assert.equal(r.counts.tab3Markers, 1);
+  assert.equal(r.counts.reviewMarkers, 0);
+  assert.equal(r.counts.fallback, false);
+});
+
+test("pairOwnedWorks: マーカーの無いコード (カルーセルの宣伝タイル) は所蔵に入らない", () => {
+  const products = [
+    { code: "b111aaa00001" }, // 所蔵 (グリッド側にマーカーがある)
+    { code: "b333ccc00003" }, // カルーセルだけに出る宣伝タイル
+  ];
+  const hrefs = [
+    "https://book.dmm.co.jp/product/100/b111aaa00001/",
+    "https://book.dmm.co.jp/review/add/b111aaa00001/",
+    "https://book.dmm.co.jp/product/300/b333ccc00003/",
+    // カルーセル側の著者リンクはマーカーではない
+    "https://book.dmm.co.jp/search/=/search-type=author/search-string=x/",
+  ];
+  const r = B.pairOwnedWorks(products, hrefs);
+  assert.deepEqual(r.ownedCodes, ["b111aaa00001"]);
+  assert.equal(r.counts.ownedCodes, 1);
+  assert.equal(r.counts.fallback, false);
+});
+
+test("pairOwnedWorks: 所蔵作品がカルーセルにも出ても ownedCodes は1回だけ", () => {
+  // 商品マップ側に同じコードが重複して現れても、所蔵リストでは
+  // 重複させない (所蔵作品はグリッドとカルーセルの両方に出うる)
+  const products = [{ code: "b111aaa00001" }, { code: "b111aaa00001" }];
+  const hrefs = [
+    "https://book.dmm.co.jp/review/add/b111aaa00001/",
+    "https://book.dmm.co.jp/product/100/b111aaa00001/#tab3",
+  ];
+  const r = B.pairOwnedWorks(products, hrefs);
+  assert.deepEqual(r.ownedCodes, ["b111aaa00001"]);
+  assert.equal(r.counts.distinctCodes, 1);
+  assert.equal(r.counts.ownedCodes, 1);
+});
+
+test("pairOwnedWorks: マーカーが無ければ fallback が立つ", () => {
+  const products = [{ code: "b111aaa00001" }, { code: "b222bbb00002" }];
+  const r = B.pairOwnedWorks(products, [
+    "https://book.dmm.co.jp/product/100/b111aaa00001/",
+  ]);
+  assert.deepEqual(r.ownedCodes, []);
+  assert.equal(r.counts.reviewMarkers, 0);
+  assert.equal(r.counts.tab3Markers, 0);
+  assert.equal(r.counts.fallback, true);
+  // 商品自体が無ければフォールバック先も無いので fallback は立たない
+  const empty = B.pairOwnedWorks([], []);
+  assert.deepEqual(empty.ownedCodes, []);
+  assert.equal(empty.counts.distinctCodes, 0);
+  assert.equal(empty.counts.fallback, false);
+});
+
+test("pairOwnedWorks: 商品一覧に無いコードのマーカーでは所蔵にならない", () => {
+  const products = [{ code: "b111aaa00001" }];
+  const r = B.pairOwnedWorks(products, [
+    "https://book.dmm.co.jp/review/add/b999zzz99999/",
+    "https://book.dmm.co.jp/product/900/b999zzz99999/#tab3",
+  ]);
+  assert.deepEqual(r.ownedCodes, []);
+  // レビューマーカー自体は数えるが、tab3 は商品一覧にあるものだけ数える
+  assert.equal(r.counts.reviewMarkers, 1);
+  assert.equal(r.counts.tab3Markers, 0);
+  assert.equal(r.counts.fallback, true);
+});
+
 test("mergeRows: 新規だけを数え、既存は上書きしない", () => {
   const rows = {
     b001: { work_id: "b001", title: "既存" },

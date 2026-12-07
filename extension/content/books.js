@@ -17,15 +17,22 @@
  * 無いため空にする。work_id は商品リンク /product/{数字}/{コード}/
  * のコード側。抽出は「全○件」カウンタから辿れる所蔵グリッド内に
  * 限る (グリッドを特定できない場合は文書全体にフォールバックする)。
- * さらに所蔵作品の確定にはカード内の所蔵マーカー (同じコードへの
+ * 所蔵作品の判定は、商品リンクと所蔵マーカー (同じコードへの
  * レビュー作成リンク /review/add/{code}/ か、#tab3 付き商品リンク)
- * を必須とする。ページ下部の「最近チェックした作品」カルーセルの
- * カードにはこのマーカーが無いため、未所蔵の宣伝タイルはもちろん、
- * カルーセル側のカードは (所蔵作品のものでも) ここでは拾わない
- * (グリッド側が文書順で先に来て拾う)。
+ * を別々に集め、コードの突き合わせで行う (判定は lib/books.js の
+ * pairOwnedWorks)。v1.4.3 では両者が同じカード要素内にある前提で
+ * 商品リンクから祖先を遡ったが、実ページではその前提が成り立たず
+ * 0件になったため、この分離方式に改めた。ページ下部の「最近チェック
+ * した作品」カルーセルのカードにはマーカーが無いため、未所蔵の
+ * 宣伝タイルは拾わない (所蔵作品がカルーセルにも出る場合はグリッド
+ * 側の商品情報が使われる)。マーカーが1つも見つからず所蔵が決まら
+ * ない場合は、従来方式 (商品リンクを全件採用) に倒して取りこぼしを
+ * 防ぎ、その旨を完了メッセージに残す。
  * 著者はリンクではなくプレーンテキストで出るため、クラス名やリンク
- * 先のヒューリスティクスでは取れない。カード内のリーフテキストを
- * 文書順に走査して拾う (判定は lib/books.js の creatorFromLeafTexts)。
+ * 先のヒューリスティクスでは取れない。所蔵マーカーのアンカーから
+ * 祖先を遡り、タイトルを含む最小の部分木をカード相当とみなして、
+ * その中のリーフテキストを文書順に走査して拾う (判定は lib/books.js
+ * の creatorFromLeafTexts)。
  */
 (function () {
   const C = window.__lcCore;
@@ -130,38 +137,6 @@
     return productAnchorCount() > 0;
   }
 
-  /*
-   * 所蔵マーカー: そのコードの作品を所蔵している場合にだけカード内に
-   * 現れるリンク。実地で確認したのは次の2種:
-   * - レビュー作成リンク https://book.dmm.co.jp/review/add/{code}/
-   * - 「単行本一覧」リンク /product/{数字}/{code}/#tab3
-   * 「最近チェックした作品」カルーセルのカードにはどちらも無い。
-   */
-  function hasOwnershipMarker(root, code) {
-    if (!root.querySelectorAll) return false;
-    for (const a of root.querySelectorAll("a[href]")) {
-      const h = a.getAttribute("href") || "";
-      if (h.includes("/review/add/" + code + "/")) return true;
-      if (h.includes("#tab3") && B.productCodeFromHref(h) === code) return true;
-    }
-    return false;
-  }
-
-  /*
-   * 商品リンクから祖先を遡り、同じコードの所蔵マーカーを含む最小の
-   * 部分木をカードのルートとする。マーカーが見つからなければ、その
-   * リンクは所蔵カードのものではない (カルーセルの宣伝タイル等)
-   * ので null を返して除外する。
-   */
-  function findCardRoot(anchor, code) {
-    let node = anchor;
-    for (let i = 0; i < 8 && node && node.nodeType === 1; i++) {
-      if (hasOwnershipMarker(node, code)) return node;
-      node = node.parentElement;
-    }
-    return null;
-  }
-
   // ルート内のリーフ要素 (子要素を持たない要素) のテキストを文書順に
   // 集める。各エントリは { text, isLink } (リンク内包かどうか)。
   function leafTextEntries(root) {
@@ -178,37 +153,32 @@
     return entries;
   }
 
-  // 現在の文書から作品行を取り出す (このページで初出のものだけ、
-  // 先勝ち)。戻り値は行の配列で、マージは lib/books.js の mergeRows。
-  // 抽出範囲は所蔵グリッド内のみ (グリッドが特定できなければ文書
-  // 全体) とし、さらにカード単位で所蔵マーカーを必須とする。
-  function extractPage(doc) {
-    const out = [];
-    const seen = new Set();
-    const scope = findGridRoot(doc) || doc;
-    const anchors = scope.querySelectorAll('a[href*="/product/"]');
-    for (const a of anchors) {
+  /*
+   * 抽出範囲内の商品リンクから商品マップを作る。コードの初出が優先
+   * だが、タイトル・表紙が空のエントリは後の出現で補う (タイトル
+   * だけのアンカーが画像アンカーより先に来る場合があるため)。
+   * 戻り値: { products (出現順の配列), byCode (Map), anchors (有効な
+   * 商品リンクの総数。重複を含む) }
+   */
+  function collectProducts(scope) {
+    const products = [];
+    const byCode = new Map();
+    let anchors = 0;
+    for (const a of scope.querySelectorAll('a[href*="/product/"]')) {
       const href = a.getAttribute("href") || "";
       // 商品コードの判定と小文字化は lib/books.js の productCodeFromHref
       // (アンダースコア入りコード dmmmg_3790 等を通し、数字を含まない
       // "volumes" のようなセグメントは弾く。lib/model.js の
       // normaliseWorkId と同じく小文字に統一し、ストア側でも同じ
       // 正規化がかかる二重防御)
-      const workId = B.productCodeFromHref(href);
-      if (!workId) continue;
-      if (seen.has(workId)) continue;
+      const code = B.productCodeFromHref(href);
+      if (!code) continue;
+      anchors += 1;
 
-      // 所蔵マーカーのあるカードだけを所蔵作品として取り出す
-      const card = findCardRoot(a, workId);
-      if (!card) continue;
-      seen.add(workId);
-
-      const img = card.querySelector ? card.querySelector("img") : null;
-
+      const img = a.querySelector ? a.querySelector("img") : null;
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
       if (!title) title = (a.getAttribute("title") || a.textContent || "").trim();
-
       let cover = "";
       if (img) {
         cover = img.getAttribute("data-src") || img.getAttribute("src") || "";
@@ -221,28 +191,12 @@
         }
       }
 
-      // 著者: まず従来のヒューリスティクス (author 系クラス / 著者系
-      // リンク) を試し、取れなければカード内のリーフテキスト走査で
-      // 拾う (著者はプレーンテキストで出るため、通常は後者が効く)
-      let creator = "";
-      const authorEl = card.querySelector
-        ? card.querySelector('[class*="author"], [class*="artist"], [class*="creator"]')
-        : null;
-      if (authorEl) creator = authorEl.textContent.trim();
-      if (!creator && card.querySelectorAll) {
-        for (const link of card.querySelectorAll("a")) {
-          if (link === a) continue;
-          const lh = link.getAttribute("href") || "";
-          if (/author|artist/.test(lh)) {
-            creator = link.textContent.trim();
-            if (creator) break;
-          }
-        }
+      const existing = byCode.get(code);
+      if (existing) {
+        if (!existing.title && title) existing.title = title;
+        if (!existing.cover_url && cover) existing.cover_url = cover;
+        continue;
       }
-      if (!creator) {
-        creator = B.creatorFromLeafTexts(leafTextEntries(card), title);
-      }
-
       let detail = href;
       try {
         const u = new URL(href, location.href);
@@ -251,19 +205,133 @@
       } catch (e) {
         /* そのまま使う */
       }
-
-      out.push({
-        source: SOURCE,
-        work_id: workId,
-        title,
-        creator,
-        category: "",
-        purchase_date: "", // 一覧には無い (詳細ページの拡張メタ収集で埋める項目)
-        cover_url: cover,
-        detail_url: detail,
-      });
+      const entry = { code, title, cover_url: cover, detail_url: detail };
+      byCode.set(code, entry);
+      products.push(entry);
     }
-    return out;
+    return { products, byCode, anchors };
+  }
+
+  /*
+   * 文書全体から所蔵マーカーのアンカーをコード別に集める。所蔵の
+   * 判定自体は pairOwnedWorks が href の一覧から行うので、ここでは
+   * 著者抽出の起点になるアンカー要素 (コードごとに初出のもの) と、
+   * 判定に渡す href の一覧を返す。
+   * - レビュー作成リンク /review/add/{code}/ (優先)
+   * - 「単行本一覧」リンク /product/{数字}/{code}/#tab3 (商品マップに
+   *   あるコードのものだけ)
+   * 「最近チェックした作品」カルーセルのカードにはどちらも無い。
+   */
+  function collectMarkerAnchors(doc, byCode) {
+    const review = new Map();
+    const tab3 = new Map();
+    const hrefs = [];
+    for (const a of doc.querySelectorAll("a[href]")) {
+      const h = a.getAttribute("href") || "";
+      hrefs.push(h);
+      const rc = B.reviewCodeFromHref(h);
+      if (rc) {
+        if (!review.has(rc)) review.set(rc, a);
+        continue;
+      }
+      if (h.includes("#tab3")) {
+        const code = B.productCodeFromHref(h.split("#")[0]);
+        if (code && byCode.has(code) && !tab3.has(code)) tab3.set(code, a);
+      }
+    }
+    return { hrefs, review, tab3 };
+  }
+
+  // 部分木の中から著者を拾う。まず従来のヒューリスティクス (author 系
+  // クラス / 著者系リンク) を試し、取れなければリーフテキスト走査で
+  // 拾う (著者はプレーンテキストで出るため、通常は後者が効く)
+  function creatorInSubtree(root, title) {
+    let creator = "";
+    const authorEl = root.querySelector
+      ? root.querySelector('[class*="author"], [class*="artist"], [class*="creator"]')
+      : null;
+    if (authorEl) creator = authorEl.textContent.trim();
+    if (!creator && root.querySelectorAll) {
+      for (const link of root.querySelectorAll("a")) {
+        const lh = link.getAttribute("href") || "";
+        if (/author|artist/.test(lh)) {
+          creator = link.textContent.trim();
+          if (creator) break;
+        }
+      }
+    }
+    if (!creator) {
+      creator = B.creatorFromLeafTexts(leafTextEntries(root), title);
+    }
+    return creator;
+  }
+
+  /*
+   * 所蔵マーカーのアンカーから祖先を遡り、タイトルを正確に含む最小の
+   * 部分木をカード相当とみなして著者を拾う。商品リンクとマーカーが
+   * 近い祖先を共有しなくても、マーカー側から辿ればカードの情報
+   * ブロックに届く想定。どの階層にもタイトルが無ければ4階層目の
+   * 部分木で試し、それも無ければ "" を返す。
+   */
+  function creatorFromMarkerAnchor(anchor, title) {
+    if (!anchor) return "";
+    const wanted = String(title || "").replace(/\s+/g, " ").trim();
+    let node = anchor;
+    let level4 = null;
+    for (let level = 0; level <= 12 && node && node.nodeType === 1; level += 1) {
+      if (level === 4) level4 = node;
+      if (wanted) {
+        const texts = leafTextEntries(node).map((e) => e.text);
+        if (texts.includes(wanted)) return creatorInSubtree(node, title);
+      }
+      node = node.parentElement;
+    }
+    if (level4) return creatorInSubtree(level4, title);
+    return "";
+  }
+
+  function toRow(p, creator) {
+    return {
+      source: SOURCE,
+      work_id: p.code,
+      title: p.title,
+      creator,
+      category: "",
+      purchase_date: "", // 一覧には無い (詳細ページの拡張メタ収集で埋める項目)
+      cover_url: p.cover_url,
+      detail_url: p.detail_url,
+    };
+  }
+
+  /*
+   * 現在の文書から作品行を取り出す。商品リンク (グリッド内) と
+   * 所蔵マーカー (文書全体) を別々に集め、コードの突き合わせで
+   * 所蔵作品を決めるため、カードの DOM 構造には依存しない。
+   * 戻り値は { rows, diag }。diag は診断用の件数で、0件終了時の
+   * メッセージにそのまま使える形にしてある。所蔵が1件も決まら
+   * なければ従来方式 (商品を全件採用、著者なし) に倒し、
+   * diag.fallback を立てる。行のマージは lib/books.js の mergeRows。
+   */
+  function extractPage(doc) {
+    const scope = findGridRoot(doc) || doc;
+    const collected = collectProducts(scope);
+    const markers = collectMarkerAnchors(doc, collected.byCode);
+    const pairing = B.pairOwnedWorks(collected.products, markers.hrefs);
+    const diag = Object.assign(
+      { productAnchors: collected.anchors },
+      pairing.counts
+    );
+    const rows = [];
+    if (pairing.fallback) {
+      for (const p of collected.products) rows.push(toRow(p, ""));
+      return { rows, diag };
+    }
+    for (const code of pairing.ownedCodes) {
+      const p = collected.byCode.get(code);
+      const anchor = markers.review.get(code) || markers.tab3.get(code);
+      rows.push(toRow(p, creatorFromMarkerAnchor(anchor, p.title)));
+    }
+    return { rows, diag };
   }
 
   let advancing = false;
@@ -302,7 +370,12 @@
       await waitForRender();
       const rows = job.rows || {};
       const before = Object.keys(rows).length;
-      const added = B.mergeRows(rows, extractPage(document));
+      const extracted = extractPage(document);
+      // 診断用の件数は最新のページのもので上書きし、フォールバックは
+      // 1ページでも発生したら完了メッセージに残す
+      job.diag = extracted.diag;
+      if (extracted.diag.fallback) job.fallback = true;
+      const added = B.mergeRows(rows, extracted.rows);
       job.rows = rows;
       const total = B.parseTotal(
         (document.body && document.body.textContent) || ""
@@ -350,7 +423,14 @@
     await saveJob(null);
     advancing = false;
     if (list.length === 0) {
-      const summary = "作品が1件も取れませんでした。ページ構造が変わっている可能性があります。";
+      // 次の失敗が自己診断できるよう、最終ページの抽出診断 (商品
+      // リンク数・コード種数・マーカー数) を文面に含める
+      const d = job.diag || {};
+      const summary =
+        "作品が1件も取れませんでした（商品リンク" + (d.productAnchors || 0) +
+        "件・コード" + (d.distinctCodes || 0) + "種・マーカー review " +
+        (d.reviewMarkers || 0) + "件/tab3 " + (d.tab3Markers || 0) +
+        "件）。ページ構造が変わっている可能性があります。";
       C.finishOverlay(summary, true);
       C.saveResult({ source: SOURCE, ok: false, summary, finishedAt: new Date().toLocaleString("ja-JP") });
       return;
@@ -358,9 +438,13 @@
     C.downloadCsv(SOURCE, list);
     const imp = await C.importRows(list);
     const totalText = job.total ? " (総件数表示: " + job.total + "件)" : "";
+    const fallbackNote = job.fallback
+      ? "（所蔵マーカーが検出できなかったため従来方式で取得しました。宣伝タイルが混ざる場合があります）"
+      : "";
     const summary =
       "完了: FANZAブックス " + list.length + "件を CSV に保存しました" + totalText +
       "。件数が総件数表示と一致するか確認してください。購入日は一覧に無いため空欄です。" +
+      fallbackNote +
       C.importSummary(imp);
     C.finishOverlay(summary, false);
     C.saveResult({ source: SOURCE, ok: true, summary, finishedAt: new Date().toLocaleString("ja-JP") });

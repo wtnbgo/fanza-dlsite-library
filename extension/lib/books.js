@@ -60,6 +60,89 @@
   }
 
   /*
+   * レビュー作成リンク /review/add/{code}/ から商品コードを取り出す
+   * (小文字化して返す)。所蔵マーカーの一種で、本棚の所蔵カードに
+   * だけ現れる。該当しなければ null。
+   */
+  const REVIEW_PATH_RE = /\/review\/add\/([a-z0-9_]+)\//i;
+
+  function reviewCodeFromHref(href) {
+    const m = String(href || "").match(REVIEW_PATH_RE);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  /*
+   * 商品一覧とページ内の全リンクから、所蔵作品のコードを決める
+   * 純粋関数。
+   *
+   * v1.4.3 までは「商品リンクと所蔵マーカーが同じカード要素内に
+   * ある」前提で商品リンクから祖先を遡っていたが、実ページでは
+   * その前提が成り立たず0件になった。そのため商品とマーカーを
+   * 分離して集め、コードの突き合わせだけで所蔵を判定する。
+   * products: [{ code, ... }] の配列 (code は productCodeFromHref で
+   *   正規化済みのもの。重複があってもよい)
+   * hrefs: ページ内の全アンカーの href 文字列の配列
+   * 所蔵マーカーは次の2種:
+   * - レビュー作成リンク /review/add/{code}/
+   * - #tab3 付き商品リンク (断片を除いてから商品コードを解釈し、
+   *   商品一覧にあるコードと一致するものだけをマーカーとして数える)
+   * 戻り値: { ownedCodes, reviewCodes, tab3Codes, counts }
+   *   ownedCodes は products の出現順で、重複は除く。
+   *   counts: { distinctCodes, reviewMarkers, tab3Markers, ownedCodes,
+   *             fallback }
+   *   fallback は「商品はあるのに所蔵が1件も決まらなかった」場合に
+   *   true になる。呼び出し側はこのとき従来方式 (商品を全件採用)
+   *   に倒して取りこぼしを防ぐ。
+   */
+  function pairOwnedWorks(products, hrefs) {
+    const list = products || [];
+    const productCodes = new Set();
+    for (const p of list) {
+      if (p && p.code) productCodes.add(p.code);
+    }
+    const reviewCodes = new Set();
+    const tab3Codes = new Set();
+    let reviewMarkers = 0;
+    let tab3Markers = 0;
+    for (const href of hrefs || []) {
+      const h = String(href || "");
+      const rc = reviewCodeFromHref(h);
+      if (rc) {
+        reviewMarkers += 1;
+        reviewCodes.add(rc);
+        continue;
+      }
+      if (h.includes("#tab3")) {
+        const code = productCodeFromHref(h.split("#")[0]);
+        if (code && productCodes.has(code)) {
+          tab3Markers += 1;
+          tab3Codes.add(code);
+        }
+      }
+    }
+    const ownedCodes = [];
+    for (const p of list) {
+      if (!p || !p.code) continue;
+      if (ownedCodes.includes(p.code)) continue;
+      if (reviewCodes.has(p.code) || tab3Codes.has(p.code)) {
+        ownedCodes.push(p.code);
+      }
+    }
+    return {
+      ownedCodes,
+      reviewCodes: Array.from(reviewCodes),
+      tab3Codes: Array.from(tab3Codes),
+      counts: {
+        distinctCodes: productCodes.size,
+        reviewMarkers,
+        tab3Markers,
+        ownedCodes: ownedCodes.length,
+        fallback: ownedCodes.length === 0 && productCodes.size > 0,
+      },
+    };
+  }
+
+  /*
    * カード内のリーフテキスト列 (文書順) から著者名を取り出す純粋関数。
    *
    * 本棚カードの著者はリンクではなくプレーンテキストで出るため、
@@ -166,6 +249,8 @@
     parsePageParam,
     buildPageUrl,
     productCodeFromHref,
+    reviewCodeFromHref,
+    pairOwnedWorks,
     creatorFromLeafTexts,
     parseTotal,
     expectedPages,
