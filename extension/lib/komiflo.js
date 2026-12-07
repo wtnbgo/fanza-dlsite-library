@@ -10,7 +10,7 @@
  *   読めない。詳細収集は描画済みページ上のコンテンツスクリプトが担う
  * ここには DOM に依存しない純粋関数 (署名付き URL の処理、一覧の
  * カード特定とレビューリンクからのストア作品 ID 抽出・タイトル選択・
- * 終端判定・ページネーション、
+ * 終端判定・ページネーション、作品情報ラベルの正規化、
  * 日付正規化、明細タイトル→日付の突き合わせ、作品詳細ジョブの
  * 結果集計とウォッチドッグ判断) だけを置く。
  * ブラウザでは self.__lcKomiflo、Node では module.exports として公開する。
@@ -88,6 +88,23 @@
   function detailUrlFor(workId) {
     const id = String(workId == null ? "" : workId);
     return /^\d+$/.test(id) ? "https://store.komiflo.com/item/" + id : null;
+  }
+
+  /*
+   * 作品情報セクションのラベル要素のテキストを正規化する。
+   * 実ページではラベル要素のテキストが「配信開始日：」のように末尾の
+   * 全角コロン付きで描画され、値は兄弟要素に別にある (2026-12-07
+   * 実地)。空白を畳んで前後を切り、末尾のコロン (全角・半角) を
+   * 落とすことで、素のラベル文字列と完全一致で比べられるようにする。
+   * 正規化は末尾コロンの除去のみで、ラベルで始まるだけの長い文字列
+   * (「配信開始日：2026/05/08」など) はラベルとは一致しない。
+   */
+  function normaliseLabelText(text) {
+    return String(text == null ? "" : text)
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[:：]\s*$/, "")
+      .trim();
   }
 
   /*
@@ -358,6 +375,7 @@
     viewerWorkId,
     storeItemIdFromReviewHref,
     detailUrlFor,
+    normaliseLabelText,
     pickTitle,
     newIdsAmong,
     maxListPage,

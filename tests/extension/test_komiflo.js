@@ -4,7 +4,7 @@
  *
  * - lib/komiflo.js の純粋ロジック (署名付き URL の除去、一覧の
  *   レビューリンクからのストア作品 ID 抽出・タイトル選択・新規 ID に
- *   よる終端判定、
+ *   よる終端判定、作品情報ラベルの正規化 (末尾コロンの除去)、
  *   ページネーションからの最終ページ判定、作品詳細ジョブの結果集計、
  *   購入明細の日付抽出
  *   (和文形式・スラッシュ形式) とタイトル→日付の突き合わせ:
@@ -598,4 +598,24 @@ test("tourWatchdogAction: ハートビート停止で recreate、上限後は gi
     K.tourWatchdogAction({ ...base, lastBeatAt: 199000, recreations: 2 }),
     "none"
   );
+});
+
+test("normaliseLabelText: 末尾コロン付きラベルが素のラベルと一致する", () => {
+  // 実ページのラベル要素は「配信開始日：」のように末尾の全角コロン
+  // 付きで描画される (値は兄弟要素)。正規化後に完全一致で比べる。
+  assert.equal(K.normaliseLabelText("配信開始日："), "配信開始日");
+  assert.equal(K.normaliseLabelText("ページ数:"), "ページ数");
+  assert.equal(K.normaliseLabelText("出版社名："), "出版社名");
+  assert.equal(K.normaliseLabelText("レーベル："), "レーベル");
+  // コロンの無いラベルもそのまま一致する
+  assert.equal(K.normaliseLabelText("配信開始日"), "配信開始日");
+  // 前後の空白・コロン前の空白も畳む
+  assert.equal(K.normaliseLabelText("  配信開始日：  "), "配信開始日");
+  assert.equal(K.normaliseLabelText("配信開始日 ："), "配信開始日");
+  // ラベルで始まるだけの長い文字列はラベルと一致しない
+  assert.notEqual(K.normaliseLabelText("配信開始日：2026/05/08"), "配信開始日");
+  assert.notEqual(K.normaliseLabelText("ページ数：450"), "ページ数");
+  // 空・null は空文字列
+  assert.equal(K.normaliseLabelText(""), "");
+  assert.equal(K.normaliseLabelText(null), "");
 });

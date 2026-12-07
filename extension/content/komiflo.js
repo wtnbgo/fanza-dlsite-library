@@ -448,10 +448,13 @@
 
   // ラベル文字列と完全一致する要素を探し、その値を返す。
   // dt/dd・th/td の兄弟、「ラベル: 値」形式の親要素、の順に探す。
+  // 実ページのラベル要素は「配信開始日：」のように末尾コロン付きの
+  // テキストで描画されるため、候補テキストは K.normaliseLabelText で
+  // 正規化してから完全一致で比べる (値は兄弟要素に別にある)。
   function labelValue(label) {
     const candidates = [];
     for (const el of document.querySelectorAll("dt, th, span, div, p, li, td")) {
-      if ((el.textContent || "").replace(/\s+/g, " ").trim() !== label) continue;
+      if (K.normaliseLabelText(el.textContent) !== label) continue;
       candidates.push(el);
     }
     // 子要素の無い (リーフな) 要素を優先する
@@ -460,7 +463,7 @@
       const sib = el.nextElementSibling;
       if (sib) {
         const v = cleanText(sib);
-        if (v && v !== label) return v;
+        if (v && K.normaliseLabelText(v) !== label) return v;
       }
       const parent = el.parentElement;
       if (parent) {
@@ -472,7 +475,7 @@
         const psib = parent.nextElementSibling;
         if (psib) {
           const v = cleanText(psib);
-          if (v && v !== label) return v;
+          if (v && K.normaliseLabelText(v) !== label) return v;
         }
       }
     }
