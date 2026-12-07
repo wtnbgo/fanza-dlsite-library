@@ -176,7 +176,10 @@
       // 自身のサークル名と、独立リーフとして実在した形式ラベル) だけ
       // を端から落としてから、従来のセグメント単位の除去
       // (stripCreatorSegment) にかける (alt はそのまま使う。
-      // DLsite の種別ラベル除去は同人には適用しない)
+      // DLsite の種別ラベル除去は同人には適用しない)。
+      // ただし最終タイトルには、出所を問わず先頭の割引バッジ
+      // (「【50%OFF】」の形) の除去を必ずかける (バッジは alt にも
+      // 混入するため。stripDiscountBadgePrefix)
       const D = window.__lcDlsite || {};
       const stripCreator = D.stripCreatorSegment ||
         ((s) => String(s || "").trim());
@@ -196,6 +199,9 @@
       }
       if (!title) title = stripCreator(evidenced(a.getAttribute("title") || ""), creator);
       if (!title) title = stripCreator(evidenced(a.textContent || ""), creator);
+      if (title && D.stripDiscountBadgePrefix) {
+        title = D.stripDiscountBadgePrefix(title);
+      }
 
       const containerText = container.textContent || "";
       const format = matchFormat(containerText);

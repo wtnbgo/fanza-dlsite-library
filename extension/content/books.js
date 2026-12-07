@@ -43,6 +43,11 @@
   const C = window.__lcCore;
   const B = window.__lcBooks;
   if (!C || !B) return;
+  // 割引バッジ除去は lib/dlsite.js の共用ヘルパーを使う (manifest の
+  // ブックスエントリにも lib/dlsite.js を載せてある)。読み込めて
+  // いない場合はタイトルをそのまま使う
+  const D = window.__lcDlsite || {};
+  const stripDiscountBadge = D.stripDiscountBadgePrefix || ((s) => s);
   const SOURCE = "fanza_books";
 
   async function loadJob() {
@@ -186,6 +191,9 @@
       let title = "";
       if (img && img.getAttribute("alt")) title = img.getAttribute("alt").trim();
       if (!title) title = (a.getAttribute("title") || a.textContent || "").trim();
+      // 先頭の割引バッジ (「【50%OFF】」の形) はタイトルではないので、
+      // 出所 (alt / テキスト) を問わず取り除く
+      if (title) title = stripDiscountBadge(title);
       let cover = "";
       if (img) {
         cover = img.getAttribute("data-src") || img.getAttribute("src") || "";

@@ -9,6 +9,9 @@
 * stripEvidencedSegments) も検証する。どちらも 2026-12-07 に
 * 実地で確認された混入例 (同人: [種別][タイトル][サークル名]、
 * DLsite: [タイトル][サークル名][種別]) が契約の中心。
+* 先頭の割引バッジ (「【50%OFF】」の形) の除去
+* (stripDiscountBadgePrefix) も検証する: 落とすのは割引バッジの
+* 形だけで、【合本版】等の他の括弧書きは保持することが契約。
 *
 * 実行 (リポジトリのルートから):
 * node --test tests/extension/test_dlsite.js
@@ -228,4 +231,35 @@ assert.equal(D.cleanTitleText(""), "");
 assert.equal(D.cleanTitleText(""), "");
 assert.equal(D.cleanTitleText(" "), "");
 assert.equal(D.cleanTitleText(null), "");
+});
+
+test("stripDiscountBadgePrefix: 先頭の割引バッジを取り除く", () => {
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】冒険者街の日常"), "冒険者街の日常");
+// バッジの後ろの空白 (半角・全角) はあってもなくてもよい
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】 冒険者街の日常"), "冒険者街の日常");
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】　冒険者街の日常"), "冒険者街の日常");
+// 全角の数字・% でもよい
+assert.equal(D.stripDiscountBadgePrefix("【50％OFF】冒険者街の日常"), "冒険者街の日常");
+assert.equal(D.stripDiscountBadgePrefix("【５０%OFF】冒険者街の日常"), "冒険者街の日常");
+assert.equal(D.stripDiscountBadgePrefix("【５０％OFF】冒険者街の日常"), "冒険者街の日常");
+// OFF の大文字小文字は問わない
+assert.equal(D.stripDiscountBadgePrefix("【50%off】冒険者街の日常"), "冒険者街の日常");
+// 重なったバッジは繰り返し取り除く
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】【30%OFF】冒険者街の日常"), "冒険者街の日常");
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】 【30%OFF】冒険者街の日常"), "冒険者街の日常");
+});
+
+test("stripDiscountBadgePrefix: 割引バッジ以外の形は変更しない", () => {
+// 他の括弧書きは正規のタイトル表記なので保持する
+assert.equal(D.stripDiscountBadgePrefix("【合本版】冒険者街の日常"), "【合本版】冒険者街の日常");
+assert.equal(D.stripDiscountBadgePrefix("【新装版】冒険者街の日常"), "【新装版】冒険者街の日常");
+// 先頭でない 50%OFF 表記はタイトル本文として保持する
+assert.equal(D.stripDiscountBadgePrefix("冒険者街の日常【50%OFF】"), "冒険者街の日常【50%OFF】");
+assert.equal(D.stripDiscountBadgePrefix("冒険者街の日常 50%OFFセール"), "冒険者街の日常 50%OFFセール");
+assert.equal(D.stripDiscountBadgePrefix("大セール50%OFF冒険者街の日常"), "大セール50%OFF冒険者街の日常");
+// バッジだけの文字列は空にせずそのまま返す
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】"), "【50%OFF】");
+assert.equal(D.stripDiscountBadgePrefix("【50%OFF】【30%OFF】"), "【30%OFF】");
+assert.equal(D.stripDiscountBadgePrefix(""), "");
+assert.equal(D.stripDiscountBadgePrefix(null), "");
 });

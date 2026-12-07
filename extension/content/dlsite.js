@@ -183,7 +183,10 @@
       // リンクテキストを使い、その場合は同一カード内で裏付けのある
       // 文字列 (このカードのサークル名と、独立リーフとして実在した
       // 種別ラベル) だけを端から落としてから、従来のセグメント単位の
-      // 整形 (cleanTitleText) にかける (alt はそのまま使う)
+      // 整形 (cleanTitleText) にかける (alt はそのまま使う)。
+      // ただし最終タイトルには、出所を問わず先頭の割引バッジ
+      // (「【50%OFF】」の形) の除去を必ずかける (同人・ブックスと
+      // 共用の stripDiscountBadgePrefix)
       const D = window.__lcDlsite || {};
       const cleanTitle = D.cleanTitleText || ((s) => String(s || "").trim());
       const leaves = leafTextsOf(container);
@@ -201,6 +204,9 @@
       }
       if (!title) title = cleanTitle(evidenced(a.getAttribute("title") || ""), creator);
       if (!title) title = cleanTitle(evidenced(a.textContent || ""), creator);
+      if (title && D.stripDiscountBadgePrefix) {
+        title = D.stripDiscountBadgePrefix(title);
+      }
 
       // 購入日: 行内にあればそれを、無ければ前の日付見出しから
       let purchaseDate = C.normaliseDate(container.textContent);

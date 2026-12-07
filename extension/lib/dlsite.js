@@ -6,6 +6,8 @@
 * タイトルの整形だけを置く (DOM に依存しない純粋関数)。
 * stripCreatorSegment は FANZA同人のコレクター (content/doujin.js)
 * からも共用する (manifest の同人エントリにもこの lib を載せる)。
+* stripDiscountBadgePrefix は同人・ブックスとも共用する
+* (manifest のブックスエントリにもこの lib を載せる)。
 * ブラウザでは self.__lcDlsite、Node では module.exports として公開する。
 */
 (function (root, factory) {
@@ -173,6 +175,33 @@ return stripTypeLabel(t);
 }
 
 /*
+* タイトル先頭の割引バッジを取り除く純粋関数。DMM の商品タイトル
+* にはセール時に「【50%OFF】」のような割引バッジが先頭に付くこと
+* があり、一覧のタイトル (alt / リンクテキスト) にもそのまま混入
+* する (2026-12-07 ユーザー実地報告。同人で確認、ブックスでも
+* 同じ形がありうる)。取り除くのは先頭の「【数字+%OFF】」の形
+* だけ: 数字は半角・全角、% は % / ％ のどちらでもよい。バッジの
+* 後ろの空白はあってもなくてもよい。重なっている場合は繰り返し
+* 取り除く。【合本版】【新装版】のような他の括弧書きや、タイトル
+* 途中の「50%OFF」表記は一切変更しない。バッジだけの文字列は
+* 空にせずそのまま返す。DLsite / FANZA同人 / FANZAブックス共用
+* で、最終タイトル (出所を問わない) に適用する。
+*/
+const DISCOUNT_BADGE_HEAD_RE = /^【\s*[0-9０-９]+\s*[%％]\s*(?:OFF|オフ)\s*】\s*/i;
+
+function stripDiscountBadgePrefix(text) {
+let t = normaliseText(text);
+if (!t) return "";
+for (;;) {
+const m = DISCOUNT_BADGE_HEAD_RE.exec(t);
+if (!m) return t;
+const rest = t.slice(m[0].length).trim();
+if (!rest) return t;
+t = rest;
+}
+}
+
+/*
 * テキストが種別ラベルそのものか判定する。基本ラベルとの完全一致、
 * または基本ラベルを「・」で連結した形 (例「マンガ・CG」) を
 * ラベルとみなす。
@@ -316,6 +345,7 @@ return t;
 return {
 TITLE_TYPE_LABELS,
 cleanTitleText,
+stripDiscountBadgePrefix,
 stripCreatorSegment,
 isTypeLabelText,
 collectTypeLeaves,
