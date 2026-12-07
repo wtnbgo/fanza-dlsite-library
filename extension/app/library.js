@@ -869,8 +869,10 @@ async function renderShelves() {
 
 /* ---- 本棚表示 (本棚風) ---- */
 
-const BOOK_W = 96; // 本1冊の幅 (px)。行分割の基準にする
+const BOOK_W = 96; // 本1冊の幅 (px)。自動配置のときの基準にする
+const BOOK_H = 140; // 本1冊の表紙の高さ (px)。幅に対する比率は固定
 const BOOK_GAP = 8; // 本同士の間隔 (px)
+const BOOKS_PER_ROW_CHOICES = [4, 5, 6, 8, 10, 12]; // 「1段の冊数」の選択肢
 
 // 本棚表示の描画コンテキスト (ウィンドウリサイズ時の再分割に使う)
 let bookshelfCtx = null; // { box, shelf, works, manual, selLabel, btnPrev, btnNext, btnOpen }
@@ -896,8 +898,9 @@ function shelfViewToggle() {
 
 /*
  * 本棚表示の本体。works を棚板の行に分割して描く。行分割は
- * コンテナの実幅から決め、リサイズ時は bookshelfCtx を使って
- * layoutBookshelfRows だけをやり直す。
+ * 本棚の books_per_row 設定 (0 = 自動でコンテナの実幅から決める)
+ * に従い、リサイズ時は bookshelfCtx を使って layoutBookshelfRows
+ * だけをやり直す。
  * manual = true のとき (通常本棚かつ layout "manual") だけ
  * ドラッグとボタンによる並べ替えができる。
  */
@@ -926,6 +929,8 @@ function renderBookshelfSection(root, shelf, works) {
       ? "本をドラッグするか、本をクリックして選択し「前へ / 後ろへ」ボタンで並べ替えできます。本のダブルクリックで作品詳細を開きます。"
       : "自動レイアウトでは表示のみです。並べ替えするには手動レイアウトに切り替えてください。"));
   }
+  // 1段の冊数は表示設定なので、通常・検索どちらの本棚にも出す
+  root.appendChild(booksPerRowControl(shelf));
 
   const ctx = { shelf, works, manual, box: el("div", { class: "bookshelf" }) };
   if (manual) {
@@ -943,6 +948,32 @@ function renderBookshelfSection(root, shelf, works) {
   root.appendChild(ctx.box);
   layoutBookshelfRows();
   refreshBookshelfToolbar();
+}
+
+/*
+ * 「1段の冊数」セレクタ。0 = 自動 (幅で決める)。表示設定として
+ * 本棚レコードに保存し、その場で段組みをやり直す。選択肢に無い
+ * 冊数 (取り込んだ値など) が保存されていれば、その値も選択肢に足す。
+ */
+function booksPerRowControl(shelf) {
+  const current = shelf.books_per_row > 0 ? shelf.books_per_row : 0;
+  const sel = el("select", {
+    onchange: async (ev) => {
+      const n = Number(ev.target.value) || 0;
+      await store.setShelfBooksPerRow(shelf.id, n);
+      shelf.books_per_row = n;
+      if (bookshelfCtx && bookshelfCtx.shelf === shelf) layoutBookshelfRows();
+    },
+  });
+  const choices = BOOKS_PER_ROW_CHOICES.slice();
+  if (current > 0 && !choices.includes(current)) choices.push(current);
+  choices.sort((a, b) => a - b);
+  for (const n of [0, ...choices]) {
+    const opt = el("option", { value: String(n) }, n === 0 ? "自動" : n + " 冊");
+    if (n === current) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  return el("p", { class: "shelf-view-toggle" }, "1段の冊数: ", sel);
 }
 
 function refreshBookshelfToolbar() {
@@ -979,14 +1010,27 @@ async function persistBookshelfOrder(keys) {
   refreshBookshelfToolbar();
 }
 
-// コンテナ幅に合わせて行に分割し直す (リサイズ時にも呼ばれる)
+// コンテナ幅に合わせて行に分割し直す (リサイズ時にも呼ばれる)。
+// 本棚に books_per_row (> 0) が設定されていれば、その冊数で段を組み、
+// 本の幅を段がコンテナに収まる大きさに拡縮する。0 (自動) のときは
+// 基準幅 BOOK_W で幅いっぱいに並べる
 function layoutBookshelfRows() {
   const ctx = bookshelfCtx;
   if (!ctx || !ctx.box.isConnected) return;
   const rawWidth = ctx.box.clientWidth;
   if (rawWidth > 0 && rawWidth < BOOK_W + 20) return; // 隠れている等、幅が取れないときは現状維持
   const width = (rawWidth || 980) - 20; // .bs-books の左右 padding 分を差し引く
-  const perRow = Math.max(1, Math.floor((width + BOOK_GAP) / (BOOK_W + BOOK_GAP)));
+  const fixed = ctx.shelf.books_per_row > 0 ? ctx.shelf.books_per_row : 0;
+  let perRow;
+  let bookW;
+  if (fixed > 0) {
+    perRow = fixed;
+    bookW = Math.max(1, Math.floor((width - (perRow - 1) * BOOK_GAP) / perRow));
+  } else {
+    perRow = Math.max(1, Math.floor((width + BOOK_GAP) / (BOOK_W + BOOK_GAP)));
+    bookW = BOOK_W;
+  }
+  const coverH = Math.round((bookW * BOOK_H) / BOOK_W);
   ctx.box.innerHTML = "";
   if (!ctx.works.length) {
     ctx.box.appendChild(el("p", { class: "note" }, "この本棚には作品がありません。"));
@@ -996,7 +1040,7 @@ function layoutBookshelfRows() {
     const row = el("div", { class: "bs-row" });
     const line = el("div", { class: "bs-books" });
     for (const w of ctx.works.slice(i, i + perRow)) {
-      line.appendChild(bookshelfBook(w, ctx.manual));
+      line.appendChild(bookshelfBook(w, ctx.manual, bookW, coverH));
     }
     row.appendChild(line);
     row.appendChild(el("div", { class: "bs-board" }));
@@ -1005,15 +1049,20 @@ function layoutBookshelfRows() {
 }
 
 // 本棚に立つ本1冊。手動レイアウト時はドラッグとクリック選択、
-// それ以外はクリックで作品詳細を開く
-function bookshelfBook(work, manual) {
+// それ以外はクリックで作品詳細を開く。bookW / coverH は段組み計算で
+// 決まった大きさで、全冊に同じ値が渡る (箱の高さがそろう前提)
+function bookshelfBook(work, manual, bookW, coverH) {
+  const img = coverImg(work, "bs-cover");
+  img.style.width = bookW + "px";
+  img.style.height = coverH + "px";
   const book = el("div", {
     class: "bs-book" + (manual && work.key === bookshelfSel ? " selected" : ""),
     title: work.title || "",
     dataset: { key: work.key },
   },
-    coverImg(work, "bs-cover"),
+    img,
     el("div", { class: "bs-title" }, work.title || "(タイトルなし)"));
+  book.style.width = bookW + "px";
   if (manual) {
     book.draggable = true;
     book.addEventListener("click", () => {

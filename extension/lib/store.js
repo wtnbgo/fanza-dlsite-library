@@ -11,13 +11,15 @@
  * ストア構成:
  *   works          key = source + "\u0000" + work_id。作品レコード全体を保持
  *   shelves        id 自動採番 {id, name, description, kind, query, layout,
- *                  created_at}。kind は "manual" (選んだ作品を保持する
- *                  通常本棚) / "search" (検索条件そのものを保持し、所属が
- *                  常にライブに決まる検索本棚)。query は検索本棚だけが
- *                  持つ {filters, sort, direction} で、通常本棚は null。
- *                  layout は "auto" / "manual" (本棚風表示の並び方。
- *                  段階1では保持だけし、編集 UI は段階2)。旧レコード
- *                  (kind 等が無い) は読み出し時に通常本棚として補完する
+ *                  books_per_row, created_at}。kind は "manual" (選んだ
+ *                  作品を保持する通常本棚) / "search" (検索条件そのものを
+ *                  保持し、所属が常にライブに決まる検索本棚)。query は
+ *                  検索本棚だけが持つ {filters, sort, direction} で、
+ *                  通常本棚は null。layout は "auto" / "manual" (本棚風
+ *                  表示の並び方)。books_per_row は本棚表示の1段の冊数で、
+ *                  0 は「自動 (幅で決める)」。どちらも表示設定なので
+ *                  両種別の本棚が持つ。旧レコード (kind 等が無い) は
+ *                  読み出し時に通常本棚として補完する
  *   shelf_works    key = [shelf_id, work_key] {shelf_id, work_key, position}
  *                  通常本棚だけが持ち、検索本棚には決して作らない
  *   sync_runs      id 自動採番 {id, kind, source, note, added, updated, created_at}
@@ -477,6 +479,7 @@
               kind: "search",
               query: shelf.query,
               layout: shelf.layout,
+              books_per_row: shelf.books_per_row,
             });
           }
           continue;
@@ -485,6 +488,7 @@
         if (shelfId === null) {
           shelfId = await createShelf(name, shelf.description || "", [], {
             layout: shelf.layout,
+            books_per_row: shelf.books_per_row,
           });
         } else if (existing.kind === "search") {
           // 同名の検索本棚には作品を追加できない
@@ -690,6 +694,7 @@
             description: shelf.description,
             kind: "search",
             layout: shelf.layout,
+            books_per_row: shelf.books_per_row,
             query: shelf.query,
             work_keys: [],
           });
@@ -701,6 +706,7 @@
           description: shelf.description,
           kind: "manual",
           layout: shelf.layout,
+          books_per_row: shelf.books_per_row,
           work_keys: members.map((w) => [w.source, w.work_id]),
         });
       }
@@ -849,9 +855,19 @@
     }
 
     /*
-     * 本棚レコードの正規形。kind / query / layout を持たない旧
-     * レコードは通常本棚 (kind "manual", query null, layout "auto")
-     * として補完する (読み出し時の補完で、保存形式の移行はしない)。
+     * 本棚表示の1段の冊数の正規形。0 は「自動 (幅で決める)」で、
+     * それ以外は正の整数だけを通す (壊れた値は 0 に倒す)。
+     */
+    function normaliseBooksPerRow(value) {
+      const n = Number(value);
+      return Number.isInteger(n) && n > 0 ? n : 0;
+    }
+
+    /*
+     * 本棚レコードの正規形。kind / query / layout / books_per_row を
+     * 持たない旧レコードは通常本棚 (kind "manual", query null,
+     * layout "auto", books_per_row 0) として補完する (読み出し時の
+     * 補完で、保存形式の移行はしない)。
      */
     function normaliseShelfRow(shelf) {
       if (!shelf) return null;
@@ -862,6 +878,7 @@
         kind,
         query: kind === "search" ? normaliseShelfQuery(shelf.query) : null,
         layout: shelf.layout === "manual" ? "manual" : "auto",
+        books_per_row: normaliseBooksPerRow(shelf.books_per_row),
       };
     }
 
@@ -895,6 +912,7 @@
         kind,
         query: kind === "search" ? normaliseShelfQuery(opts.query) : null,
         layout: opts.layout === "manual" ? "manual" : "auto",
+        books_per_row: normaliseBooksPerRow(opts.books_per_row),
         created_at: model.nowIso(),
       });
       // 検索本棚には所属作品を持たせない
@@ -925,6 +943,17 @@
       await backend.put("shelves", {
         ...shelf,
         layout: layout === "manual" ? "manual" : "auto",
+      });
+    }
+
+    // 本棚表示の1段の冊数 (0 = 自動 (幅で決める)。表示設定なので
+    // 通常・検索どちらの本棚にも効く)
+    async function setShelfBooksPerRow(shelfId, count) {
+      const shelf = await backend.get("shelves", shelfId);
+      if (!shelf) return;
+      await backend.put("shelves", {
+        ...shelf,
+        books_per_row: normaliseBooksPerRow(count),
       });
     }
 
@@ -1705,6 +1734,7 @@
       createSearchShelf,
       setShelfQuery,
       setShelfLayout,
+      setShelfBooksPerRow,
       reorderShelfWorks,
       repairShelfWorkPositions,
       addWorksToShelf,

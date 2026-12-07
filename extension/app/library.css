@@ -143,6 +143,10 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
 }
 .bs-book .bs-title {
   font-size: 10.5px; line-height: 1.35; color: #374151; margin-top: 3px;
+  /* 高さは常に2行分 (10.5px × 1.35 × 2) に固定する。1行タイトルでも
+     帯の高さが変わらないので、本の箱の高さが全冊そろい、下端を棚板に
+     そろえたときに表紙の上端も一直線に並ぶ */
+  height: 28.35px;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .bs-board {

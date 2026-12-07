@@ -1748,6 +1748,82 @@ test("本棚の kind: 既定は manual で、旧レコード (kind 無し) も m
   }
 });
 
+test("本棚の books_per_row: 既定は 0 (自動) で、setter と正規化が効く", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  const manualId = await store.createShelf("通常棚", "");
+  const searchId = await store.createSearchShelf("検索棚", {
+    filters: {},
+    sort: "title",
+    direction: "asc",
+  });
+  // 既定は 0 (自動 = 幅で決める)
+  assert.equal((await store.getShelf(manualId)).books_per_row, 0);
+  assert.equal((await store.getShelf(searchId)).books_per_row, 0);
+  // setter: 正の整数はそのまま保存され、検索本棚にも効く
+  await store.setShelfBooksPerRow(manualId, 6);
+  assert.equal((await store.getShelf(manualId)).books_per_row, 6);
+  await store.setShelfBooksPerRow(searchId, 8);
+  assert.equal((await store.getShelf(searchId)).books_per_row, 8);
+  // 0 に戻すと自動
+  await store.setShelfBooksPerRow(manualId, 0);
+  assert.equal((await store.getShelf(manualId)).books_per_row, 0);
+  // 壊れた値はすべて 0 (自動) に倒れる
+  for (const bad of [-3, 2.5, "abc", null, undefined, NaN]) {
+    await store.setShelfBooksPerRow(manualId, bad);
+    assert.equal((await store.getShelf(manualId)).books_per_row, 0, String(bad));
+  }
+  // 存在しない本棚には何もしない (例外にならない)
+  await store.setShelfBooksPerRow(99999, 5);
+  // 名前変更では books_per_row は保持される
+  await store.setShelfBooksPerRow(manualId, 10);
+  await store.updateShelf(manualId, "改名した通常棚", "");
+  assert.equal((await store.getShelf(manualId)).books_per_row, 10);
+  // 旧レコード (books_per_row 無し / 壊れた値) は読み出し時に補完される
+  await backend.put("shelves", {
+    name: "旧形式の棚",
+    description: "",
+    created_at: "2026-01-01T00:00:00+0900",
+  });
+  await backend.put("shelves", {
+    name: "壊れた棚",
+    description: "",
+    books_per_row: "x",
+    created_at: "2026-01-01T00:00:00+0900",
+  });
+  await backend.put("shelves", {
+    name: "冊数あり棚",
+    description: "",
+    books_per_row: 7,
+    created_at: "2026-01-01T00:00:00+0900",
+  });
+  const byName = new Map((await store.listShelves()).map((s) => [s.name, s]));
+  assert.equal(byName.get("旧形式の棚").books_per_row, 0);
+  assert.equal(byName.get("壊れた棚").books_per_row, 0);
+  assert.equal(byName.get("冊数あり棚").books_per_row, 7);
+});
+
+test("export/import 往復: books_per_row が移る", async () => {
+  const a = newStore();
+  const manualId = await a.createShelf("手動棚", "");
+  await a.setShelfBooksPerRow(manualId, 6);
+  const searchId = await a.createSearchShelf("検索棚", {
+    filters: {},
+    sort: "title",
+    direction: "asc",
+  });
+  await a.setShelfBooksPerRow(searchId, 12);
+  const parsed = JSON.parse(await a.exportJson());
+  assert.equal(parsed.shelves.find((s) => s.name === "手動棚").books_per_row, 6);
+  assert.equal(parsed.shelves.find((s) => s.name === "検索棚").books_per_row, 12);
+
+  const b = newStore();
+  await b.importJsonText(await a.exportJson());
+  const byName = new Map((await b.listShelves()).map((s) => [s.name, s]));
+  assert.equal(byName.get("手動棚").books_per_row, 6);
+  assert.equal(byName.get("検索棚").books_per_row, 12);
+});
+
 test("検索本棚: 条件を保持し shelf_works を作らず、所属はライブに決まる", async () => {
   const backend = createMemoryBackend();
   const store = createStore(backend);
