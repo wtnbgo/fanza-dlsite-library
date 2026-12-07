@@ -162,6 +162,39 @@ chrome.runtime.onStartup.addListener(() => {
 });
 runPublisherLabelRepair();
 
+/*
+ * shelf_works の position 埋め戻し (本棚の手動レイアウトの土台)。
+ * 修復パスと同じタイミングに走らせる。冪等で、連番が合って
+ * いない行だけを書き換える (ワーカーの寿命内では1回だけ実行)。
+ */
+let shelfPositionRepairPromise = null;
+function runShelfPositionRepair() {
+  if (!shelfPositionRepairPromise) {
+    shelfPositionRepairPromise = (async () => {
+      try {
+        const store = await getStore();
+        const r = await store.repairShelfWorkPositions();
+        if (r.updated > 0) {
+          console.info(
+            "[lc-shelves] 本棚の並び順 (position) を埋め戻しました: " + r.updated + "件"
+          );
+        }
+      } catch (e) {
+        console.error("[lc-shelves]", e);
+      }
+    })();
+  }
+  return shelfPositionRepairPromise;
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  runShelfPositionRepair();
+});
+chrome.runtime.onStartup.addListener(() => {
+  runShelfPositionRepair();
+});
+runShelfPositionRepair();
+
 /* ---- 「開いて収集」ジョブランナー ----
  *
  * ポップアップのボタンから起動する。対象ページのタブが無ければ開き、

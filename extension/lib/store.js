@@ -10,8 +10,16 @@
  *
  * ストア構成:
  *   works          key = source + "\u0000" + work_id。作品レコード全体を保持
- *   shelves        id 自動採番 {id, name, description, created_at}
+ *   shelves        id 自動採番 {id, name, description, kind, query, layout,
+ *                  created_at}。kind は "manual" (選んだ作品を保持する
+ *                  通常本棚) / "search" (検索条件そのものを保持し、所属が
+ *                  常にライブに決まる検索本棚)。query は検索本棚だけが
+ *                  持つ {filters, sort, direction} で、通常本棚は null。
+ *                  layout は "auto" / "manual" (本棚風表示の並び方。
+ *                  段階1では保持だけし、編集 UI は段階2)。旧レコード
+ *                  (kind 等が無い) は読み出し時に通常本棚として補完する
  *   shelf_works    key = [shelf_id, work_key] {shelf_id, work_key, position}
+ *                  通常本棚だけが持ち、検索本棚には決して作らない
  *   sync_runs      id 自動採番 {id, kind, source, note, added, updated, created_at}
  *   enrich_attempts key = work_key
  *     {work_key, attempts, last_attempt_at, gave_up, last_reason}
@@ -448,16 +456,39 @@
       for (const shelf of shelves || []) {
         const name = String((shelf && shelf.name) || "").trim();
         if (!name) continue;
+        // kind を持たない旧形式の export は通常本棚として復元する
+        const kind = shelf.kind === "search" ? "search" : "manual";
         const all = await backend.getAll("shelves");
-        let shelfId = null;
+        let existing = null;
         for (const s of all) {
           if (s.name === name) {
-            shelfId = s.id;
+            existing = normaliseShelfRow(s);
             break;
           }
         }
+        if (kind === "search") {
+          // 検索本棚は条件だけを復元する (所属作品は持たない)。
+          // 同名の検索本棚があれば条件を上書きし、無ければ作る。
+          // 同名の通常本棚がある場合はそちらを優先して何もしない
+          if (existing && existing.kind === "search") {
+            await setShelfQuery(existing.id, shelf.query);
+          } else if (!existing) {
+            await createShelf(name, shelf.description || "", [], {
+              kind: "search",
+              query: shelf.query,
+              layout: shelf.layout,
+            });
+          }
+          continue;
+        }
+        let shelfId = existing ? existing.id : null;
         if (shelfId === null) {
-          shelfId = await createShelf(name, shelf.description || "");
+          shelfId = await createShelf(name, shelf.description || "", [], {
+            layout: shelf.layout,
+          });
+        } else if (existing.kind === "search") {
+          // 同名の検索本棚には作品を追加できない
+          continue;
         }
         const keys = [];
         for (const pair of shelf.work_keys || []) {
@@ -651,10 +682,25 @@
         shelves: [],
       };
       for (const shelf of shelves) {
+        if (shelf.kind === "search") {
+          // 検索本棚は条件を書き出し、所属作品は書き出さない
+          // (所属は取り込み先でも条件からライブに決まる)
+          payload.shelves.push({
+            name: shelf.name,
+            description: shelf.description,
+            kind: "search",
+            layout: shelf.layout,
+            query: shelf.query,
+            work_keys: [],
+          });
+          continue;
+        }
         const members = await shelfWorks(shelf.id);
         payload.shelves.push({
           name: shelf.name,
           description: shelf.description,
+          kind: "manual",
+          layout: shelf.layout,
           work_keys: members.map((w) => [w.source, w.work_id]),
         });
       }
@@ -773,26 +819,119 @@
 
     /* ---- 本棚 ---- */
 
+    /*
+     * 検索本棚の条件 {filters, sort, direction} を正規形にする。
+     * 絞り込みキーは既知のものだけを通し (未知のキーは捨てる)、
+     * 並び替えは model.SORT_KEYS の範囲に収める。条件が壊れて
+     * いても「条件なし」の検索本棚として扱える形に倒す。
+     */
+    function normaliseShelfQuery(query) {
+      const out = {
+        filters: model.emptyFilters(),
+        sort: "purchase_date",
+        direction: "desc",
+      };
+      if (!query || typeof query !== "object") return out;
+      const src = query.filters && typeof query.filters === "object" ? query.filters : {};
+      for (const k of model.FILTER_KEYS) {
+        if (src[k] != null) out.filters[k] = String(src[k]);
+      }
+      for (const k of model.FILTER_ARRAY_KEYS) {
+        if (Array.isArray(src[k])) {
+          out.filters[k] = src[k].map((v) => String(v)).filter((v) => v);
+        }
+      }
+      if (model.SORT_KEYS.includes(query.sort)) out.sort = query.sort;
+      if (query.direction === "asc" || query.direction === "desc") {
+        out.direction = query.direction;
+      }
+      return out;
+    }
+
+    /*
+     * 本棚レコードの正規形。kind / query / layout を持たない旧
+     * レコードは通常本棚 (kind "manual", query null, layout "auto")
+     * として補完する (読み出し時の補完で、保存形式の移行はしない)。
+     */
+    function normaliseShelfRow(shelf) {
+      if (!shelf) return null;
+      const kind = shelf.kind === "search" ? "search" : "manual";
+      return {
+        ...shelf,
+        description: shelf.description || "",
+        kind,
+        query: kind === "search" ? normaliseShelfQuery(shelf.query) : null,
+        layout: shelf.layout === "manual" ? "manual" : "auto",
+      };
+    }
+
+    async function getShelf(shelfId) {
+      return normaliseShelfRow(await backend.get("shelves", shelfId));
+    }
+
     async function listShelves() {
-      const shelves = await backend.getAll("shelves");
+      const shelves = (await backend.getAll("shelves")).map(normaliseShelfRow);
       const rows = await backend.getAll("shelf_works");
       const counts = new Map();
       for (const r of rows) counts.set(r.shelf_id, (counts.get(r.shelf_id) || 0) + 1);
+      // 検索本棚の件数は、保存した条件に今一致する作品数 (ライブ)
+      if (shelves.some((s) => s.kind === "search")) {
+        const works = await exportWorks();
+        for (const s of shelves) {
+          if (s.kind === "search") {
+            counts.set(s.id, model.filterWorks(works, s.query.filters).length);
+          }
+        }
+      }
       shelves.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       return shelves.map((s) => ({ ...s, count: counts.get(s.id) || 0 }));
     }
 
-    async function createShelf(name, description = "", workKeys = []) {
+    async function createShelf(name, description = "", workKeys = [], opts = {}) {
+      const kind = opts.kind === "search" ? "search" : "manual";
       const id = await backend.put("shelves", {
         name,
         description: description || "",
+        kind,
+        query: kind === "search" ? normaliseShelfQuery(opts.query) : null,
+        layout: opts.layout === "manual" ? "manual" : "auto",
         created_at: model.nowIso(),
       });
-      if (workKeys && workKeys.length) await addWorksToShelf(id, workKeys);
+      // 検索本棚には所属作品を持たせない
+      if (kind === "manual" && workKeys && workKeys.length) {
+        await addWorksToShelf(id, workKeys);
+      }
       return id;
     }
 
+    async function createSearchShelf(name, query, description = "") {
+      return createShelf(name, description, [], { kind: "search", query });
+    }
+
+    // 検索本棚の条件を差し替える (通常本棚には何もしない)
+    async function setShelfQuery(shelfId, query) {
+      const shelf = await getShelf(shelfId);
+      if (!shelf || shelf.kind !== "search") return;
+      await backend.put("shelves", {
+        ...shelf,
+        query: normaliseShelfQuery(query),
+      });
+    }
+
+    // 本棚風表示の並び方 (段階2で編集 UI を付ける。今は保持だけ)
+    async function setShelfLayout(shelfId, layout) {
+      const shelf = await backend.get("shelves", shelfId);
+      if (!shelf) return;
+      await backend.put("shelves", {
+        ...shelf,
+        layout: layout === "manual" ? "manual" : "auto",
+      });
+    }
+
     async function addWorksToShelf(shelfId, workKeys) {
+      // 検索本棚には所属作品を持たせない (所属は条件で決まる)
+      const shelf = await getShelf(shelfId);
+      if (shelf && shelf.kind === "search") return;
       const rows = await backend.getAll("shelf_works");
       let base = 0;
       for (const r of rows) {
@@ -836,6 +975,17 @@
     }
 
     async function shelfWorks(shelfId) {
+      const shelf = await getShelf(shelfId);
+      if (shelf && shelf.kind === "search") {
+        // 検索本棚の所属は条件からライブに決まる (保存順ではなく
+        // 条件に含まれる並び替えで返す)
+        const works = await exportWorks();
+        return model.sortWorks(
+          model.filterWorks(works, shelf.query.filters),
+          shelf.query.sort,
+          shelf.query.direction
+        );
+      }
       const rows = (await backend.getAll("shelf_works")).filter(
         (r) => r.shelf_id === shelfId
       );
@@ -850,6 +1000,47 @@
         return (a.work.seq || 0) - (b.work.seq || 0);
       });
       return works.map((x) => x.work);
+    }
+
+    /*
+     * shelf_works の position 埋め戻し (一回きり・冪等)。
+     * position を持たない行 (旧形式で作られた所属) に、現在の
+     * 本棚順 (shelfWorks の並び: position 昇順 → 取り込み順) の
+     * まま連番を振る。本棚風表示の手動レイアウト (段階2) が
+     * position を前提にできるよう土台を揃えるための修復パスで、
+     * 並び自体は変えない。既にその順位の連番が振られた行には
+     * 触らない (2回目以降は updated 0 になる)。
+     * 戻り値: { scanned, updated }
+     */
+    async function repairShelfWorkPositions() {
+      const rows = await backend.getAll("shelf_works");
+      const works = await allWorks();
+      const seqByKey = new Map(works.map((w) => [w.key, w.seq || 0]));
+      const byShelf = new Map();
+      for (const r of rows) {
+        if (!byShelf.has(r.shelf_id)) byShelf.set(r.shelf_id, []);
+        byShelf.get(r.shelf_id).push(r);
+      }
+      let updated = 0;
+      for (const shelfRows of byShelf.values()) {
+        const ordered = shelfRows.slice().sort((a, b) => {
+          const pa = a.position || 0;
+          const pb = b.position || 0;
+          if (pa !== pb) return pa - pb;
+          const sa = seqByKey.get(a.work_key) || 0;
+          const sb = seqByKey.get(b.work_key) || 0;
+          if (sa !== sb) return sa - sb;
+          return a.work_key < b.work_key ? -1 : a.work_key > b.work_key ? 1 : 0;
+        });
+        for (let i = 0; i < ordered.length; i++) {
+          const want = i + 1;
+          if (ordered[i].position !== want) {
+            await backend.put("shelf_works", { ...ordered[i], position: want });
+            updated += 1;
+          }
+        }
+      }
+      return { scanned: rows.length, updated };
     }
 
     /* ---- 作品の編集 ---- */
@@ -1459,7 +1650,12 @@
       findDuplicates,
       stats,
       listShelves,
+      getShelf,
       createShelf,
+      createSearchShelf,
+      setShelfQuery,
+      setShelfLayout,
+      repairShelfWorkPositions,
       addWorksToShelf,
       removeWorkFromShelf,
       updateShelf,

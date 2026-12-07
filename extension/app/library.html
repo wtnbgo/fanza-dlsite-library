@@ -90,6 +90,8 @@
       <button type="button" id="shelf-add-sel" class="btn sub">選択を本棚へ追加</button>
       <input type="text" id="filter-shelf-name" placeholder="絞り込み結果の本棚名">
       <button type="button" id="shelf-from-filter" class="btn sub">絞り込み全件から本棚を作成</button>
+      <input type="text" id="search-shelf-name" placeholder="検索本棚の名前">
+      <button type="button" id="shelf-as-search" class="btn sub">現在の条件を検索本棚として保存</button>
     </div>
 
     <div id="works" class="works"></div>
@@ -136,6 +138,16 @@
   <section id="tab-data" class="tab-page" hidden>
     <div id="sync-status"></div>
     <p id="data-stats"></p>
+
+    <h2>表示設定</h2>
+    <p>
+      <label>アプリを開いたときの画面
+        <select id="pref-home">
+          <option value="list">一覧</option>
+          <option value="shelves">本棚</option>
+        </select>
+      </label>
+    </p>
 
     <h2>import (取り込み)</h2>
     <p class="note">コレクターの CSV、または export した JSON を取り込みます。(ソース, ID) で
@@ -228,8 +240,15 @@
       画面の購入日表示は空のままです。購入年フィルタは購入日だけを
       対象にします。</p>
     <h2>本棚</h2>
-    <p>一覧で作品を選択して本棚を作るか、絞り込み結果の全件から本棚を
-      作れます。本棚タブでは名前の変更・作品の除去・削除ができます。</p>
+    <p>本棚には2種類あります。通常本棚は選んだ作品を保持するもので、
+      一覧で作品を選択して作るか、絞り込み結果の全件から作れます。
+      検索本棚は作品ではなく検索条件そのものを保存するもので、所属する
+      作品は開くたびに条件から決まります。一覧の「現在の条件を検索本棚
+      として保存」から作れ、本棚タブで条件の確認・現在の条件での
+      上書きができます。どちらの本棚も本棚タブで名前の変更・削除が
+      でき、通常本棚は作品の除去もできます。</p>
+    <p>「データ・設定」の表示設定で、アプリを開いたときの画面を
+      一覧 / 本棚から選べます。</p>
   </section>
 </main>
 

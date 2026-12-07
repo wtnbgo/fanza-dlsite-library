@@ -14,6 +14,7 @@ const PREFS_KEY = "lcUiPrefs";
 
 const state = {
   tab: "list",
+  home: "list",
   filters: model.emptyFilters(),
   sort: "purchase_date",
   direction: "desc",
@@ -24,6 +25,7 @@ const state = {
   currentWorks: [],
   total: 0,
   shelfId: null,
+  shelves: [],
 };
 
 // タグ画面での複数選択 (自分のタグ・公式タグをまたいで保持する)
@@ -99,6 +101,7 @@ function loadPrefs() {
     if (prefs.direction) state.direction = prefs.direction;
     if (prefs.view) state.view = prefs.view;
     if (prefs.pageSize) state.pageSize = prefs.pageSize;
+    if (prefs.home === "shelves" || prefs.home === "list") state.home = prefs.home;
   } catch (e) {
     /* 壊れた設定は無視する */
   }
@@ -114,6 +117,7 @@ function savePrefs() {
         direction: state.direction,
         view: state.view,
         pageSize: state.pageSize,
+        home: state.home,
       })
     );
   } catch (e) {
@@ -208,15 +212,24 @@ async function buildFilterOptions() {
     "公式タグなし",
     f.meta_tag
   );
+  // 本棚フィルタで検索本棚を選んだ場合は、その条件を適用する
+  // (送信ハンドラが種別を見て分岐できるよう一覧を保持しておく)
+  state.shelves = shelves;
   setSelectOptions(
     $("f-shelf"),
-    shelves.map((s) => ({ value: String(s.id), label: s.name })),
+    shelves.map((s) => ({
+      value: String(s.id),
+      label: s.kind === "search" ? s.name + " (検索本棚)" : s.name,
+    })),
     "本棚で絞らない",
     f.shelf
   );
+  // 作品の追加先にできるのは通常本棚だけ (検索本棚の所属は条件で決まる)
   setSelectOptions(
     $("add-to-shelf"),
-    shelves.map((s) => ({ value: String(s.id), label: s.name })),
+    shelves
+      .filter((s) => s.kind !== "search")
+      .map((s) => ({ value: String(s.id), label: s.name })),
     "追加先の本棚"
   );
 }
@@ -697,6 +710,95 @@ function watchDetailJobDone(key) {
   chrome.storage.onChanged.addListener(listener);
 }
 
+/* ---- 検索本棚 ---- */
+
+function shelfById(id) {
+  return state.shelves.find((s) => String(s.id) === String(id)) || null;
+}
+
+/*
+ * 現在の一覧の条件 (絞り込み + 並び替え) を検索本棚の条件として
+ * 取り出す。本棚フィルタが検索本棚を指している場合は、適用時に
+ * 自己参照で空振りしないよう外す (検索本棚の所属は shelf_ids
+ * では解決できないため)。
+ */
+function currentConditionsQuery() {
+  const filters = { ...model.emptyFilters(), ...state.filters };
+  filters.user_tags = Array.isArray(filters.user_tags) ? filters.user_tags.slice() : [];
+  filters.meta_tags = Array.isArray(filters.meta_tags) ? filters.meta_tags.slice() : [];
+  if (filters.shelf) {
+    const target = shelfById(filters.shelf);
+    if (target && target.kind === "search") filters.shelf = "";
+  }
+  return { filters, sort: state.sort, direction: state.direction };
+}
+
+// 検索本棚の保存条件を一覧へ適用する
+function applySearchShelf(shelf) {
+  if (!shelf || shelf.kind !== "search" || !shelf.query) return;
+  const filters = { ...model.emptyFilters(), ...shelf.query.filters };
+  filters.user_tags = Array.isArray(filters.user_tags) ? filters.user_tags.slice() : [];
+  filters.meta_tags = Array.isArray(filters.meta_tags) ? filters.meta_tags.slice() : [];
+  // 検索本棚への本棚フィルタは所属として解決できないため外す
+  if (filters.shelf) {
+    const target = shelfById(filters.shelf);
+    if (target && target.kind === "search") filters.shelf = "";
+  }
+  state.filters = filters;
+  state.sort = shelf.query.sort || "purchase_date";
+  state.direction = shelf.query.direction || "desc";
+  state.page = 1;
+  savePrefs();
+  switchTab("list");
+}
+
+async function saveCurrentAsSearchShelf(name) {
+  const id = await store.createSearchShelf(name, currentConditionsQuery());
+  flash("検索本棚「" + name + "」を保存しました");
+  state.shelfId = id;
+  switchTab("shelves");
+}
+
+const SORT_LABELS = {
+  purchase_date: "購入日",
+  title: "タイトル",
+  creator: "著者・サークル",
+  release_date: "発売日",
+  added_date: "追加日",
+};
+
+// 検索本棚の条件を人が読める形に要約する
+function describeQuery(query) {
+  const f = (query && query.filters) || {};
+  const parts = [];
+  if (f.q) parts.push("キーワード「" + f.q + "」");
+  if (f.source) parts.push("ソース: " + sourceLabel(f.source));
+  if (f.category) parts.push("種別: " + f.category);
+  if (f.creator) parts.push("著者・サークル: " + f.creator);
+  if (f.publisher) parts.push("出版社: " + f.publisher);
+  if (f.label) parts.push("レーベル: " + f.label);
+  if (f.year) parts.push("購入年: " + f.year);
+  if (f.read_status) parts.push("既読: " + f.read_status);
+  if (f.user_tag) parts.push("自分のタグ: " + f.user_tag);
+  if (f.meta_tag) parts.push("公式タグ: " + f.meta_tag);
+  if (Array.isArray(f.user_tags) && f.user_tags.length) {
+    parts.push("自分のタグ (すべて含む): " + f.user_tags.join(", "));
+  }
+  if (Array.isArray(f.meta_tags) && f.meta_tags.length) {
+    parts.push("公式タグ (すべて含む): " + f.meta_tags.join(", "));
+  }
+  if (f.enriched === "yes") parts.push("詳細収集: 収集済み");
+  else if (f.enriched === "no") parts.push("詳細収集: 未収集");
+  else if (f.enriched === "failed") parts.push("詳細収集: 収集失敗");
+  if (f.shelf) {
+    const target = shelfById(f.shelf);
+    parts.push("本棚: " + (target ? target.name : f.shelf));
+  }
+  const head = parts.length ? parts.join(" / ") : "条件なし (全件)";
+  const sortLabel = SORT_LABELS[query && query.sort] || "購入日";
+  return head + " / 並び替え: " + sortLabel + (query && query.direction === "asc" ? " 昇順" : " 降順");
+}
+
 /* ---- 本棚 ---- */
 
 async function renderShelves() {
@@ -708,9 +810,25 @@ async function renderShelves() {
   }
   root.appendChild(
     el("p", { class: "note" },
-      "本棚の一覧です。本棚は蔵書一覧で作品を選択するか、絞り込み結果の全件から作れます。")
+      "本棚の一覧です。通常本棚は蔵書一覧で作品を選択するか、絞り込み結果の全件から作れます。" +
+      "検索本棚は検索条件そのものを保存する本棚で、所属する作品は条件からライブに決まります。")
+  );
+  // 検索本棚の作成 (一覧の現在の条件をそのまま保存する)
+  const searchNameInput = el("input", { type: "text", placeholder: "検索本棚の名前" });
+  root.appendChild(
+    el("p", null,
+      searchNameInput,
+      " ",
+      el("button", {
+        class: "btn sub",
+        onclick: async () => {
+          await saveCurrentAsSearchShelf(searchNameInput.value.trim() || "検索本棚");
+        },
+      }, "現在の条件を検索本棚として保存")
+    )
   );
   const shelves = await store.listShelves();
+  state.shelves = shelves;
   if (!shelves.length) {
     root.appendChild(el("p", null, "まだ本棚がありません。"));
     return;
@@ -728,6 +846,7 @@ async function renderShelves() {
           },
         },
         s.name + " ",
+        s.kind === "search" ? el("span", { class: "badge search" }, "検索本棚") : null,
         el("span", { class: "cnt" }, "(" + s.count + " 件) " + (s.description || ""))
       )
     );
@@ -737,10 +856,15 @@ async function renderShelves() {
 
 async function renderShelfDetail(root, shelfId) {
   const shelves = await store.listShelves();
+  state.shelves = shelves;
   const shelf = shelves.find((s) => s.id === shelfId);
   if (!shelf) {
     state.shelfId = null;
     renderShelves();
+    return;
+  }
+  if (shelf.kind === "search") {
+    await renderSearchShelfDetail(root, shelf);
     return;
   }
   const works = await store.shelfWorks(shelfId);
@@ -804,6 +928,92 @@ async function renderShelfDetail(root, shelfId) {
       onclick: async () => {
         if (!confirm("本棚「" + shelf.name + "」を削除しますか？ (作品自体は消えません)")) return;
         await store.deleteShelf(shelfId);
+        state.shelfId = null;
+        flash("本棚を削除しました");
+        renderShelves();
+      },
+    }, "この本棚を削除する"))
+  );
+}
+
+// 検索本棚の詳細: 保存した条件と、条件に今一致する作品 (ライブ) を
+// 表示する。所属は保存されていないため作品の除去はできず、条件の
+// 確認・一覧への適用・現在の条件での上書き・名前変更・削除を行う
+async function renderSearchShelfDetail(root, shelf) {
+  const works = await store.shelfWorks(shelf.id);
+
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn sub",
+      onclick: () => {
+        state.shelfId = null;
+        renderShelves();
+      },
+    }, "← 本棚一覧へ"))
+  );
+  root.appendChild(
+    el("h2", null,
+      shelf.name + " ",
+      el("span", { class: "badge search" }, "検索本棚"),
+      " (" + works.length + " 件)")
+  );
+  if (shelf.description) root.appendChild(el("p", { class: "note" }, shelf.description));
+  root.appendChild(
+    el("p", { class: "note" },
+      "この本棚は作品ではなく検索条件を保存したものです。表示される作品は" +
+      "現在の蔵書に条件を適用した結果で、取り込みに合わせて自動で増減します。")
+  );
+  root.appendChild(el("p", null, el("strong", null, "条件: "), describeQuery(shelf.query)));
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn",
+      onclick: () => applySearchShelf(shelf),
+    }, "この条件を一覧に適用する"))
+  );
+
+  const grid = el("div", { class: "works grid" });
+  if (!works.length) {
+    grid.appendChild(el("p", { class: "note" }, "条件に一致する作品がありません。"));
+  }
+  for (const w of works) grid.appendChild(workCard(w));
+  root.appendChild(grid);
+
+  // 名前・説明の変更
+  const nameInput = el("input", { type: "text", value: shelf.name });
+  const descInput = el("input", { type: "text", value: shelf.description || "" });
+  root.appendChild(el("h2", null, "本棚の編集"));
+  root.appendChild(
+    el("p", null,
+      el("label", null, "名前 ", nameInput),
+      " ",
+      el("label", null, "説明 ", descInput),
+      " ",
+      el("button", {
+        class: "btn",
+        onclick: async () => {
+          await store.updateShelf(shelf.id, nameInput.value.trim() || shelf.name, descInput.value);
+          flash("本棚を更新しました");
+          renderShelves();
+        },
+      }, "保存する")
+    )
+  );
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn sub",
+      onclick: async () => {
+        await store.setShelfQuery(shelf.id, currentConditionsQuery());
+        flash("検索条件を現在の条件で更新しました");
+        renderShelves();
+      },
+    }, "条件を現在の条件で更新"))
+  );
+  root.appendChild(
+    el("p", null, el("button", {
+      class: "btn sub",
+      onclick: async () => {
+        if (!confirm("検索本棚「" + shelf.name + "」を削除しますか？ (作品自体は消えません)")) return;
+        await store.deleteShelf(shelf.id);
         state.shelfId = null;
         flash("本棚を削除しました");
         renderShelves();
@@ -1045,6 +1255,7 @@ async function renderData() {
   const st = await store.stats();
   $("data-stats").textContent =
     "現在の蔵書: 全 " + st.total + " 件 / 拡張メタ収集済み " + st.enriched + " 件";
+  $("pref-home").value = state.home;
 
   const { pending, lastImport } = await syncStatus();
   const box = $("sync-status");
@@ -1146,6 +1357,16 @@ async function renderEnrichPanel() {
 /* ---- データタブの操作 ---- */
 
 function initDataActions() {
+  $("pref-home").addEventListener("change", () => {
+    state.home = $("pref-home").value === "shelves" ? "shelves" : "list";
+    savePrefs();
+    flash(
+      "次回アプリを開いたときは「" +
+        (state.home === "shelves" ? "本棚" : "一覧") +
+        "」画面で開きます"
+    );
+  });
+
   $("import-run").addEventListener("click", async () => {
     const file = $("import-file").files[0];
     let text = $("import-text").value;
@@ -1280,6 +1501,13 @@ function initDataActions() {
 function initListActions() {
   $("filters").addEventListener("submit", (ev) => {
     ev.preventDefault();
+    // 本棚フィルタで検索本棚が選ばれていたら、所属で絞るのではなく
+    // その保存条件を一覧へ適用する
+    const chosen = shelfById($("f-shelf").value);
+    if (chosen && chosen.kind === "search") {
+      applySearchShelf(chosen);
+      return;
+    }
     readFilterForm();
     state.page = 1;
     savePrefs();
@@ -1371,6 +1599,11 @@ function initListActions() {
     state.shelfId = id;
     switchTab("shelves");
   });
+  $("shelf-as-search").addEventListener("click", async () => {
+    readFilterForm();
+    const name = $("search-shelf-name").value.trim() || "検索本棚";
+    await saveCurrentAsSearchShelf(name);
+  });
 }
 
 /* ---- 初期化 ---- */
@@ -1388,7 +1621,7 @@ function init() {
   initListActions();
   initDataActions();
   initTagActions();
-  switchTab("list");
+  switchTab(state.home === "shelves" ? "shelves" : "list");
 }
 
 init();

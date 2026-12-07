@@ -1727,3 +1727,193 @@ test("Komiflo work_id 移行: ペイロードに detail_url が無ければ正�
   assert.equal(moved.detail_url, "https://store.komiflo.com/item/1995");
   assert.equal(await store.getWorkBySourceId("komiflo", "33056"), null);
 });
+
+test("本棚の kind: 既定は manual で、旧レコード (kind 無し) も manual として読める", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.createShelf("通常棚", "");
+  // 旧形式の本棚レコード (kind / query / layout を持たない) を直接置く
+  await backend.put("shelves", {
+    name: "旧形式の棚",
+    description: "",
+    created_at: "2026-01-01T00:00:00+0900",
+  });
+  const shelves = await store.listShelves();
+  assert.equal(shelves.length, 2);
+  for (const s of shelves) {
+    assert.equal(s.kind, "manual", s.name);
+    assert.equal(s.query, null, s.name);
+    assert.equal(s.layout, "auto", s.name);
+    assert.equal(s.count, 0, s.name);
+  }
+});
+
+test("検索本棚: 条件を保持し shelf_works を作らず、所属はライブに決まる", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "DL作品2", creator: "サークルA", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "DL作品1", creator: "サークルB", category: "book", purchase_date: "" },
+    { source: "fanza_books", work_id: "b0000000001", title: "ブックス作品", creator: "著者", category: "", purchase_date: "" },
+  ]);
+  const bkKey = model.workKey("fanza_books", "b0000000001");
+  const id = await store.createSearchShelf("DLsite棚", {
+    filters: { source: "dlsite", bogus_key: "x" },
+    sort: "title",
+    direction: "asc",
+  });
+  // 条件は正規化されて保持される (未知のキーは落ち、並び替えは通る)
+  const shelf = await store.getShelf(id);
+  assert.equal(shelf.kind, "search");
+  assert.equal(shelf.layout, "auto");
+  assert.equal(shelf.query.filters.source, "dlsite");
+  assert.ok(!("bogus_key" in shelf.query.filters));
+  assert.equal(shelf.query.sort, "title");
+  assert.equal(shelf.query.direction, "asc");
+  // 検索本棚には所属行を作らない
+  assert.deepEqual(await backend.getAll("shelf_works"), []);
+  // 件数と所属は条件からライブに決まる (タイトル昇順)
+  const listed = (await store.listShelves()).find((s) => s.id === id);
+  assert.equal(listed.count, 2);
+  const members = await store.shelfWorks(id);
+  assert.deepEqual(members.map((w) => w.title), ["DL作品1", "DL作品2"]);
+  // 一覧への適用は listWorks に条件を渡す経路
+  const viaList = await store.listWorks(shelf.query.filters, {
+    sort: shelf.query.sort,
+    direction: shelf.query.direction,
+  });
+  assert.equal(viaList.total, 2);
+  // 作品を追加しても所属行は作られず、件数も変わらない
+  await store.addWorksToShelf(id, [bkKey]);
+  assert.deepEqual(await backend.getAll("shelf_works"), []);
+  assert.equal((await store.listShelves()).find((s) => s.id === id).count, 2);
+  // 新しい一致作品を取り込むと、所属は自動で増える
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000003", title: "DL作品3", creator: "サークルC", category: "game", purchase_date: "" },
+  ]);
+  assert.equal((await store.listShelves()).find((s) => s.id === id).count, 3);
+  // 名前変更では kind / query は保持される
+  await store.updateShelf(id, "改名した検索棚", "");
+  const renamed = await store.getShelf(id);
+  assert.equal(renamed.name, "改名した検索棚");
+  assert.equal(renamed.kind, "search");
+  assert.equal(renamed.query.filters.source, "dlsite");
+  // 条件を差し替えると所属が変わる
+  await store.setShelfQuery(id, {
+    filters: { source: "fanza_books" },
+    sort: "purchase_date",
+    direction: "desc",
+  });
+  const after = await store.getShelf(id);
+  assert.equal(after.query.filters.source, "fanza_books");
+  assert.deepEqual((await store.shelfWorks(id)).map((w) => w.key), [bkKey]);
+  // 通常本棚には setShelfQuery は効かない
+  const manualId = await store.createShelf("通常棚", "");
+  await store.setShelfQuery(manualId, { filters: { source: "dlsite" } });
+  assert.equal((await store.getShelf(manualId)).query, null);
+});
+
+test("本棚の position: 追加で連番が付き、埋め戻しは現在の順序のまま冪等", async () => {
+  const backend = createMemoryBackend();
+  const store = createStore(backend);
+  await store.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "作品A", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000002", title: "作品B", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000003", title: "作品C", creator: "サークル", category: "game", purchase_date: "" },
+    { source: "dlsite", work_id: "RJ000004", title: "作品D", creator: "サークル", category: "game", purchase_date: "" },
+  ]);
+  const keyA = model.workKey("dlsite", "RJ000001");
+  const keyB = model.workKey("dlsite", "RJ000002");
+  const keyC = model.workKey("dlsite", "RJ000003");
+  const keyD = model.workKey("dlsite", "RJ000004");
+  // 追加のたびに末尾へ連番が付く
+  const shelfId = await store.createShelf("連番棚", "", [keyA, keyB]);
+  await store.addWorksToShelf(shelfId, [keyC]);
+  let rows = (await backend.getAll("shelf_works")).filter((r) => r.shelf_id === shelfId);
+  rows.sort((a, b) => a.position - b.position);
+  assert.deepEqual(rows.map((r) => [r.work_key, r.position]), [
+    [keyA, 1],
+    [keyB, 2],
+    [keyC, 3],
+  ]);
+  // 旧形式の所属 (position 無し) を直接置く。現在の表示順は
+  // position 0 同士を取り込み順 (seq) で並べた A → D
+  const legacyId = await backend.put("shelves", {
+    name: "旧形式の棚",
+    description: "",
+    created_at: "2026-01-01T00:00:00+0900",
+  });
+  await backend.put("shelf_works", { shelf_id: legacyId, work_key: keyD });
+  await backend.put("shelf_works", { shelf_id: legacyId, work_key: keyA });
+  assert.deepEqual((await store.shelfWorks(legacyId)).map((w) => w.key), [keyA, keyD]);
+
+  const r1 = await store.repairShelfWorkPositions();
+  // 埋め戻しは旧形式の2行だけ (連番棚の行は既に 1..3 で触らない)
+  assert.equal(r1.updated, 2);
+  rows = (await backend.getAll("shelf_works")).filter((r) => r.shelf_id === legacyId);
+  rows.sort((a, b) => a.position - b.position);
+  assert.deepEqual(rows.map((r) => [r.work_key, r.position]), [
+    [keyA, 1],
+    [keyD, 2],
+  ]);
+  // 並びは埋め戻し前と同じ
+  assert.deepEqual((await store.shelfWorks(legacyId)).map((w) => w.key), [keyA, keyD]);
+  // 冪等: 2回目は何も変わらない
+  const r2 = await store.repairShelfWorkPositions();
+  assert.equal(r2.updated, 0);
+});
+
+test("export/import 往復: 検索本棚は条件だけが移り、旧形式 export は通常本棚になる", async () => {
+  const a = newStore();
+  await a.importRows([
+    { source: "dlsite", work_id: "RJ000001", title: "DL作品", creator: "サークルA", category: "game", purchase_date: "" },
+    { source: "fanza_books", work_id: "b0000000001", title: "ブックス作品", creator: "著者B", category: "", purchase_date: "" },
+  ]);
+  const dlKey = model.workKey("dlsite", "RJ000001");
+  await a.createShelf("手動棚", "", [dlKey]);
+  await a.createSearchShelf("検索棚", {
+    filters: { creator: "サークルA" },
+    sort: "title",
+    direction: "asc",
+  });
+
+  const parsed = JSON.parse(await a.exportJson());
+  const expSearch = parsed.shelves.find((s) => s.name === "検索棚");
+  assert.equal(expSearch.kind, "search");
+  assert.equal(expSearch.query.filters.creator, "サークルA");
+  assert.equal(expSearch.query.sort, "title");
+  assert.deepEqual(expSearch.work_keys, []);
+  const expManual = parsed.shelves.find((s) => s.name === "手動棚");
+  assert.equal(expManual.kind, "manual");
+  assert.deepEqual(expManual.work_keys, [["dlsite", "RJ000001"]]);
+
+  // 別のストアへ取り込むと、種別と条件がそのまま復元される
+  const b = newStore();
+  await b.importJsonText(await a.exportJson());
+  const shelvesB = await b.listShelves();
+  const searchB = shelvesB.find((s) => s.name === "検索棚");
+  assert.equal(searchB.kind, "search");
+  assert.equal(searchB.query.filters.creator, "サークルA");
+  assert.equal(searchB.count, 1);
+  assert.deepEqual((await b.shelfWorks(searchB.id)).map((w) => w.key), [dlKey]);
+  const manualB = shelvesB.find((s) => s.name === "手動棚");
+  assert.equal(manualB.kind, "manual");
+  assert.deepEqual((await b.shelfWorks(manualB.id)).map((w) => w.key), [dlKey]);
+
+  // kind を持たない旧形式の export は通常本棚として復元される
+  const c = newStore();
+  await c.importJsonText(JSON.stringify({
+    format: "fanza-dlsite-library/1",
+    works: [
+      { source: "dlsite", work_id: "RJ000001", title: "DL作品", creator: "サークルA" },
+    ],
+    shelves: [
+      { name: "旧棚", description: "", work_keys: [["dlsite", "RJ000001"]] },
+    ],
+  }));
+  const shelvesC = await c.listShelves();
+  assert.equal(shelvesC.length, 1);
+  assert.equal(shelvesC[0].kind, "manual");
+  assert.equal(shelvesC[0].query, null);
+  assert.deepEqual((await c.shelfWorks(shelvesC[0].id)).map((w) => w.key), [dlKey]);
+});

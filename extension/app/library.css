@@ -88,6 +88,7 @@ code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
 }
 .badge.read { background: #ecfdf5; color: #065f46; }
 .badge.enriched { background: #fef3c7; color: #92400e; }
+.badge.search { background: #dbeafe; color: #1e40af; }
 
 /* リスト表示 */
 .works.list { margin-top: 12px; }
